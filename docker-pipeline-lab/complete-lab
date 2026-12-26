@@ -1,0 +1,582 @@
+Lab 3: Using Docker Resources in Concourse CI Pipelines
+Lab Objectives
+By the end of this lab, you will be able to:
+
+Understand how to integrate Docker with Concourse CI pipelines for containerized application development
+Define and configure Docker image resources in Concourse pipeline configurations
+Utilize Docker containers effectively within Concourse CI jobs
+Build, tag, and push Docker images through automated pipeline processes
+Implement best practices for containerized CI/CD workflows using open-source tools
+Prerequisites
+Before starting this lab, you should have:
+
+Basic understanding of Linux command line operations
+Fundamental knowledge of Docker concepts (containers, images, Dockerfile)
+Basic familiarity with YAML syntax
+Understanding of CI/CD pipeline concepts
+Experience with text editors like nano or vim
+Lab Environment
+Al Nafi provides Linux-based cloud machines for this lab. Simply click Start Lab to access your dedicated Linux machine. The provided machine is bare metal with no pre-installed tools, so you will install all required software during the lab exercises.
+
+Task 1: Environment Setup and Tool Installation
+Subtask 1.1: Install Docker
+First, we need to install Docker on our Linux machine.
+
+# Update the package index
+sudo apt update
+
+# Install required packages
+sudo apt install -y apt-transport-https ca-certificates curl gnupg lsb-release
+
+# Add Docker's official GPG key
+curl -fsSL https://download.docker.com/linux/ubuntu/gpg | sudo gpg --dearmor -o /usr/share/keyrings/docker-archive-keyring.gpg
+
+# Set up the stable repository
+echo "deb [arch=$(dpkg --print-architecture) signed-by=/usr/share/keyrings/docker-archive-keyring.gpg] https://download.docker.com/linux/ubuntu $(lsb_release -cs) stable" | sudo tee /etc/apt/sources.list.d/docker.list > /dev/null
+
+# Update package index again
+sudo apt update
+
+# Install Docker Engine
+sudo apt install -y docker-ce docker-ce-cli containerd.io
+
+# Add current user to docker group
+sudo usermod -aG docker $USER
+
+# Start and enable Docker service
+sudo systemctl start docker
+sudo systemctl enable docker
+Log out and log back in for the group changes to take effect, or run:
+
+newgrp docker
+Verify Docker installation:
+
+docker --version
+docker run hello-world
+Subtask 1.2: Install Concourse CI
+We'll install Concourse using Docker Compose for simplicity.
+
+# Install Docker Compose
+sudo curl -L "https://github.com/docker/compose/releases/latest/download/docker-compose-$(uname -s)-$(uname -m)" -o /usr/local/bin/docker-compose
+sudo chmod +x /usr/local/bin/docker-compose
+
+# Verify installation
+docker-compose --version
+Create a directory for Concourse:
+
+mkdir -p ~/concourse-lab
+cd ~/concourse-lab
+Create a docker-compose.yml file for Concourse:
+
+cat > docker-compose.yml << 'EOF'
+version: '3'
+
+services:
+  concourse-db:
+    image: postgres:13
+    environment:
+      POSTGRES_DB: concourse
+      POSTGRES_USER: concourse_user
+      POSTGRES_PASSWORD: concourse_pass
+    logging:
+      driver: "json-file"
+      options:
+        max-file: "5"
+        max-size: "10m"
+
+  concourse:
+    image: concourse/concourse:7.9.1
+    command: quickstart
+    privileged: true
+    depends_on: [concourse-db]
+    ports: ["8080:8080"]
+    environment:
+      CONCOURSE_POSTGRES_HOST: concourse-db
+      CONCOURSE_POSTGRES_USER: concourse_user
+      CONCOURSE_POSTGRES_PASSWORD: concourse_pass
+      CONCOURSE_POSTGRES_DATABASE: concourse
+      CONCOURSE_EXTERNAL_URL: http://localhost:8080
+      CONCOURSE_ADD_LOCAL_USER: test:test
+      CONCOURSE_MAIN_TEAM_LOCAL_USER: test
+      CONCOURSE_WORKER_BAGGAGECLAIM_DRIVER: overlay
+      CONCOURSE_CLIENT_SECRET: Y29uY291cnNlLXdlYg==
+      CONCOURSE_TSA_CLIENT_SECRET: Y29uY291cnNlLXdvcmtlcg==
+      CONCOURSE_X_FRAME_OPTIONS: allow
+      CONCOURSE_CONTENT_SECURITY_POLICY: "*"
+      CONCOURSE_CLUSTER_NAME: tutorial
+      CONCOURSE_WORKER_CONTAINERD_DNS_SERVER: "8.8.8.8"
+      CONCOURSE_WORKER_RUNTIME: "containerd"
+    logging:
+      driver: "json-file"
+      options:
+        max-file: "5"
+        max-size: "10m"
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
+EOF
+Start Concourse:
+
+docker-compose up -d
+Wait for services to start (about 2-3 minutes), then verify:
+
+docker-compose ps
+Subtask 1.3: Install Fly CLI
+Install the Fly CLI tool to interact with Concourse:
+
+# Download fly CLI
+curl -L -o fly "http://localhost:8080/api/v1/cli?arch=amd64&platform=linux"
+chmod +x fly
+sudo mv fly /usr/local/bin/
+
+# Verify installation
+fly --version
+Login to Concourse:
+
+fly -t tutorial login -c http://localhost:8080 -u test -p test
+Task 2: Define a Docker Image Resource
+Subtask 2.1: Create a Sample Application
+First, let's create a simple Node.js application that we'll containerize:
+
+mkdir -p ~/docker-pipeline-lab
+cd ~/docker-pipeline-lab
+Create a simple Node.js application:
+
+cat > app.js << 'EOF'
+const express = require('express');
+const app = express();
+const port = 3000;
+
+app.get('/', (req, res) => {
+  res.json({
+    message: 'Hello from Dockerized Node.js App!',
+    timestamp: new Date().toISOString(),
+    version: '1.0.0'
+  });
+});
+
+app.get('/health', (req, res) => {
+  res.json({
+    status: 'healthy',
+    uptime: process.uptime()
+  });
+});
+
+app.listen(port, '0.0.0.0', () => {
+  console.log(`App listening at http://0.0.0.0:${port}`);
+});
+EOF
+Create a package.json file:
+
+cat > package.json << 'EOF'
+{
+  "name": "docker-pipeline-app",
+  "version": "1.0.0",
+  "description": "Sample app for Docker pipeline lab",
+  "main": "app.js",
+  "scripts": {
+    "start": "node app.js",
+    "test": "echo \"Test passed\" && exit 0"
+  },
+  "dependencies": {
+    "express": "^4.18.2"
+  }
+}
+EOF
+Create a Dockerfile:
+
+cat > Dockerfile << 'EOF'
+FROM node:18-alpine
+
+WORKDIR /app
+
+COPY package*.json ./
+RUN npm install --only=production
+
+COPY . .
+
+EXPOSE 3000
+
+USER node
+
+CMD ["npm", "start"]
+EOF
+Subtask 2.2: Create Pipeline Configuration with Docker Image Resource
+Create a Concourse pipeline that defines a Docker image resource:
+
+cat > pipeline.yml << 'EOF'
+resources:
+  - name: source-code
+    type: git
+    source:
+      uri: file:///tmp/source
+      branch: main
+
+  - name: docker-image
+    type: docker-image
+    source:
+      repository: my-app
+      tag: latest
+      insecure_registries: ["localhost:5000"]
+
+  - name: base-image
+    type: docker-image
+    source:
+      repository: node
+      tag: 18-alpine
+
+jobs:
+  - name: test-app
+    plan:
+      - get: source-code
+        trigger: true
+      - get: base-image
+      - task: run-tests
+        config:
+          platform: linux
+          image_resource:
+            type: docker-image
+            source:
+              repository: node
+              tag: 18-alpine
+          inputs:
+            - name: source-code
+          run:
+            path: sh
+            args:
+              - -c
+              - |
+                cd source-code
+                npm install
+                npm test
+                echo "Tests completed successfully!"
+
+  - name: build-image
+    plan:
+      - get: source-code
+        trigger: true
+        passed: [test-app]
+      - task: build-docker-image
+        privileged: true
+        config:
+          platform: linux
+          image_resource:
+            type: docker-image
+            source:
+              repository: concourse/docker-image-resource
+              tag: latest
+          inputs:
+            - name: source-code
+          outputs:
+            - name: built-image
+          run:
+            path: sh
+            args:
+              - -c
+              - |
+                cd source-code
+                echo "Building Docker image..."
+                docker build -t my-app:latest .
+                docker save my-app:latest -o ../built-image/image.tar
+                echo "Docker image built and saved successfully!"
+
+  - name: deploy-local
+    plan:
+      - get: source-code
+        trigger: true
+        passed: [build-image]
+      - task: deploy-container
+        privileged: true
+        config:
+          platform: linux
+          image_resource:
+            type: docker-image
+            source:
+              repository: docker
+              tag: latest
+          inputs:
+            - name: source-code
+          run:
+            path: sh
+            args:
+              - -c
+              - |
+                cd source-code
+                echo "Deploying application..."
+                docker build -t my-app:latest .
+                docker stop my-app-container || true
+                docker rm my-app-container || true
+                docker run -d --name my-app-container -p 3001:3000 my-app:latest
+                echo "Application deployed successfully!"
+                echo "Testing deployment..."
+                sleep 5
+                curl -f http://localhost:3001/ || echo "Deployment test failed"
+EOF
+Task 3: Use Docker Containers in Jobs
+Subtask 3.1: Create Git Repository for Source Code
+Since we're working on a single machine, we'll create a local Git repository:
+
+# Initialize git repository
+git init
+git config user.name "Lab User"
+git config user.email "lab@example.com"
+
+# Add files to git
+git add .
+git commit -m "Initial commit with Node.js app"
+
+# Create a bare repository for Concourse to use
+cd ..
+git clone --bare docker-pipeline-lab docker-pipeline-lab.git
+cd docker-pipeline-lab
+Update the pipeline to use the correct Git path:
+
+sed -i 's|file:///tmp/source|file:///home/'$USER'/docker-pipeline-lab.git|g' pipeline.yml
+Subtask 3.2: Set the Pipeline
+Set the pipeline in Concourse:
+
+fly -t tutorial set-pipeline -p docker-lab -c pipeline.yml
+When prompted, type y to confirm.
+
+Unpause the pipeline:
+
+fly -t tutorial unpause-pipeline -p docker-lab
+Subtask 3.3: Monitor Pipeline Execution
+Check the pipeline status:
+
+fly -t tutorial pipelines
+Trigger the pipeline manually:
+
+fly -t tutorial trigger-job -j docker-lab/test-app
+Watch the job execution:
+
+fly -t tutorial watch -j docker-lab/test-app
+You can also view the pipeline in the web interface by opening a browser and navigating to http://localhost:8080. Login with username test and password test.
+
+Task 4: Build and Push a Docker Image
+Subtask 4.1: Set Up Local Docker Registry
+For this lab, we'll set up a local Docker registry to simulate pushing images:
+
+# Start a local Docker registry
+docker run -d -p 5000:5000 --name registry registry:2
+
+# Verify registry is running
+curl http://localhost:5000/v2/
+Subtask 4.2: Create Enhanced Pipeline with Image Push
+Create an enhanced pipeline that builds and pushes Docker images:
+
+cat > enhanced-pipeline.yml << 'EOF'
+resources:
+  - name: source-code
+    type: git
+    source:
+      uri: file:///home/USER_PLACEHOLDER/docker-pipeline-lab.git
+      branch: main
+
+  - name: docker-image
+    type: docker-image
+    source:
+      repository: localhost:5000/my-app
+      tag: latest
+      insecure_registries: ["localhost:5000"]
+
+  - name: docker-image-versioned
+    type: docker-image
+    source:
+      repository: localhost:5000/my-app
+      tag: v1.0.0
+      insecure_registries: ["localhost:5000"]
+
+jobs:
+  - name: test-and-build
+    plan:
+      - get: source-code
+        trigger: true
+      - task: run-tests
+        config:
+          platform: linux
+          image_resource:
+            type: docker-image
+            source:
+              repository: node
+              tag: 18-alpine
+          inputs:
+            - name: source-code
+          run:
+            path: sh
+            args:
+              - -c
+              - |
+                cd source-code
+                echo "Installing dependencies..."
+                npm install
+                echo "Running tests..."
+                npm test
+                echo "All tests passed!"
+
+  - name: build-and-push-latest
+    plan:
+      - get: source-code
+        trigger: true
+        passed: [test-and-build]
+      - put: docker-image
+        params:
+          build: source-code
+          dockerfile: source-code/Dockerfile
+          tag_as_latest: true
+
+  - name: build-and-push-versioned
+    plan:
+      - get: source-code
+        trigger: true
+        passed: [test-and-build]
+      - put: docker-image-versioned
+        params:
+          build: source-code
+          dockerfile: source-code/Dockerfile
+
+  - name: integration-test
+    plan:
+      - get: docker-image
+        trigger: true
+        passed: [build-and-push-latest]
+      - task: test-container
+        privileged: true
+        config:
+          platform: linux
+          image_resource:
+            type: docker-image
+            source:
+              repository: docker
+              tag: latest
+          run:
+            path: sh
+            args:
+              - -c
+              - |
+                echo "Pulling and testing the built image..."
+                docker pull localhost:5000/my-app:latest
+                docker run -d --name test-container -p 3002:3000 localhost:5000/my-app:latest
+                sleep 10
+                echo "Testing application endpoints..."
+                curl -f http://localhost:3002/ && echo "Root endpoint test passed"
+                curl -f http://localhost:3002/health && echo "Health endpoint test passed"
+                docker stop test-container
+                docker rm test-container
+                echo "Integration tests completed successfully!"
+EOF
+Replace the placeholder with your actual username:
+
+sed -i 's|USER_PLACEHOLDER|'$USER'|g' enhanced-pipeline.yml
+Subtask 4.3: Deploy Enhanced Pipeline
+Set the enhanced pipeline:
+
+fly -t tutorial set-pipeline -p docker-enhanced -c enhanced-pipeline.yml
+Confirm with y and unpause the pipeline:
+
+fly -t tutorial unpause-pipeline -p docker-enhanced
+Subtask 4.4: Trigger and Monitor the Enhanced Pipeline
+Trigger the pipeline:
+
+fly -t tutorial trigger-job -j docker-enhanced/test-and-build
+Monitor the pipeline execution:
+
+fly -t tutorial watch -j docker-enhanced/test-and-build
+Check all jobs in the pipeline:
+
+fly -t tutorial jobs -p docker-enhanced
+Subtask 4.5: Verify Docker Images in Registry
+Check that images were pushed to the local registry:
+
+# List repositories in registry
+curl http://localhost:5000/v2/_catalog
+
+# List tags for our application
+curl http://localhost:5000/v2/my-app/tags/list
+
+# Verify images locally
+docker images | grep my-app
+Pull and test the image from registry:
+
+docker pull localhost:5000/my-app:latest
+docker run -d --name final-test -p 3003:3000 localhost:5000/my-app:latest
+
+# Wait a moment for container to start
+sleep 5
+
+# Test the application
+curl http://localhost:3003/
+curl http://localhost:3003/health
+
+# Clean up
+docker stop final-test
+docker rm final-test
+Troubleshooting Tips
+Common Issues and Solutions
+Issue: Docker permission denied Solution: Ensure your user is in the docker group and restart your session
+
+sudo usermod -aG docker $USER
+newgrp docker
+Issue: Concourse jobs failing with "resource not found" Solution: Check that the Git repository path is correct and accessible
+
+ls -la ~/docker-pipeline-lab.git
+Issue: Docker registry connection refused Solution: Verify the registry container is running
+
+docker ps | grep registry
+docker logs registry
+Issue: Pipeline not triggering automatically Solution: Check resource configuration and trigger manually
+
+fly -t tutorial check-resource -r docker-enhanced/source-code
+Verification and Testing
+Verify Complete Setup
+Run these commands to verify everything is working:
+
+# Check Concourse is running
+curl -s http://localhost:8080/api/v1/info
+
+# Check Docker registry
+curl -s http://localhost:5000/v2/
+
+# List pipelines
+fly -t tutorial pipelines
+
+# Check pipeline jobs
+fly -t tutorial jobs -p docker-enhanced
+
+# Verify Docker images
+docker images | grep -E "(my-app|localhost:5000)"
+Test the Complete Workflow
+Make a change to trigger the pipeline:
+
+cd ~/docker-pipeline-lab
+
+# Update the application
+sed -i 's/version: '\''1.0.0'\''/version: '\''1.1.0'\''/g' app.js
+
+# Commit changes
+git add .
+git commit -m "Update version to 1.1.0"
+
+# Update bare repository
+cd ../docker-pipeline-lab.git
+git --bare update-server-info
+cd ../docker-pipeline-lab
+
+# Trigger pipeline
+fly -t tutorial trigger-job -j docker-enhanced/test-and-build
+Conclusion
+In this comprehensive lab, you have successfully:
+
+Set up a complete CI/CD environment using Docker and Concourse CI on a single Linux machine
+Defined Docker image resources in Concourse pipelines, learning how to reference and use container images as pipeline resources
+Utilized Docker containers in jobs by configuring image resources for different pipeline tasks and understanding how containers provide consistent execution environments
+Built and pushed Docker images through automated pipeline processes, including versioning and registry management
+Implemented a complete containerized workflow from source code to tested, deployed container images
+This lab demonstrates the power of combining Docker with Concourse CI for modern DevOps practices. You've learned how Docker resources enable consistent, reproducible builds and deployments, while Concourse provides the orchestration needed for complex CI/CD workflows.
+
+The skills you've developed here are directly applicable to real-world scenarios where teams need to:
+
+Automate application building and testing in containerized environments
+Manage Docker image lifecycles through CI/CD pipelines
+Ensure consistent deployment environments across development, testing, and production
+Implement infrastructure-as-code practices for container orchestration
+These foundational concepts will serve you well as you continue to explore more advanced topics in containerization, microservices architecture, and cloud-native application development.
