@@ -1,0 +1,160 @@
+---
+resources:
+- name: source-code
+  type: git
+  source:
+    uri: https://github.com/concourse/examples.git
+    branch: master
+
+jobs:
+# Fan-out pattern: one job triggers multiple parallel jobs
+- name: source-analysis
+  plan:
+  - get: source-code
+    trigger: true
+  - task: analyze-source
+    config:
+      platform: linux
+      image_resource:
+        type: registry-image
+        source:
+          repository: ubuntu
+          tag: "20.04"
+      run:
+        path: bash
+        args:
+        - -c
+        - |
+          echo "=== Source Code Analysis ==="
+          echo "Analyzing source code structure..."
+          sleep 5
+          echo "Code analysis completed"
+
+# Matrix-style parallel jobs for multiple environments (fan-out)
+- name: test-environment-dev
+  plan:
+  - get: source-code
+    passed: [source-analysis]
+    trigger: true
+  - task: test-dev-environment
+    config:
+      platform: linux
+      image_resource:
+        type: registry-image
+        source:
+          repository: ubuntu
+          tag: "20.04"
+      run:
+        path: bash
+        args:
+        - -c
+        - |
+          echo "=== Development Environment Tests ==="
+          echo "Setting up development environment..."
+          sleep 4
+          echo "Running development-specific tests..."
+          sleep 8
+          echo "Development environment tests completed"
+
+- name: test-environment-staging
+  plan:
+  - get: source-code
+    passed: [source-analysis]
+    trigger: true
+  - task: test-staging-environment
+    config:
+      platform: linux
+      image_resource:
+        type: registry-image
+        source:
+          repository: ubuntu
+          tag: "20.04"
+      run:
+        path: bash
+        args:
+        - -c
+        - |
+          echo "=== Staging Environment Tests ==="
+          echo "Setting up staging environment..."
+          sleep 5
+          echo "Running staging-specific tests..."
+          sleep 10
+          echo "Staging environment tests completed"
+
+- name: test-environment-prod
+  plan:
+  - get: source-code
+    passed: [source-analysis]
+    trigger: true
+  - task: test-prod-environment
+    config:
+      platform: linux
+      image_resource:
+        type: registry-image
+        source:
+          repository: ubuntu
+          tag: "20.04"
+      run:
+        path: bash
+        args:
+        - -c
+        - |
+          echo "=== Production-like Environment Tests ==="
+          echo "Setting up production-like environment..."
+          sleep 6
+          echo "Running production validation tests..."
+          sleep 12
+          echo "Production environment tests completed"
+
+# Fan-in pattern: multiple jobs converge into one release job
+- name: generate-release
+  plan:
+  - get: source-code
+    passed: [test-environment-dev, test-environment-staging, test-environment-prod]
+    trigger: true
+  - task: build-release
+    config:
+      platform: linux
+      image_resource:
+        type: registry-image
+        source:
+          repository: ubuntu
+          tag: "20.04"
+      run:
+        path: bash
+        args:
+        - -c
+        - |
+          echo "=== Generate Release Job ==="
+          echo "All environment tests passed, generating release at: $(date)"
+          echo "Dev environment: verified"
+          echo "Staging environment: verified"
+          echo "Production environment: verified"
+          sleep 5
+          echo "Packaging release artifacts..."
+          sleep 5
+          echo "Release generated successfully at: $(date)"
+
+# Final notification job, runs after the release is generated
+- name: notify-release
+  plan:
+  - get: source-code
+    passed: [generate-release]
+    trigger: true
+  - task: send-release-notification
+    config:
+      platform: linux
+      image_resource:
+        type: registry-image
+        source:
+          repository: ubuntu
+          tag: "20.04"
+      run:
+        path: bash
+        args:
+        - -c
+        - |
+          echo "=== Release Notification Job ==="
+          echo "Notifying stakeholders of new release at: $(date)"
+          sleep 3
+          echo "Notification sent successfully"

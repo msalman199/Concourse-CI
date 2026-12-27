@@ -1,0 +1,578 @@
+Lab 4: Running Parallel Jobs in Concourse CI/CD Pipelines
+Lab Objectives
+By the end of this lab, students will be able to:
+
+Understand the concept of parallel job execution in Concourse CI/CD pipelines
+Define and configure parallel jobs in pipeline YAML configuration files using fan-out and fan-in patterns
+Deploy a multi-job pipeline that executes tasks concurrently
+Monitor and analyze the execution of parallel jobs in Concourse
+Compare estimated sequential versus parallel execution times to understand performance gains
+Prerequisites
+Before starting this lab, students should have:
+
+Basic understanding of Linux command line operations
+Familiarity with YAML syntax and structure
+Knowledge of Concourse CI fundamentals (pipelines, jobs, resources) from previous labs
+Understanding of basic CI/CD pipeline concepts
+Experience with text editors (nano, vim, or similar)
+Required tools installed during the lab (commands provided in Task 1):
+
+sudo apt update && sudo apt install -y wget curl docker.io docker-compose git nano
+Note: This lab uses an isolated, self-owned or provided practice environment (such as an Al Nafi cloud machine). All pipeline actions are performed against a local Concourse instance you control. Do not point any of these pipelines at production systems or third-party infrastructure.
+
+Lab Environment Setup
+Note: Al Nafi provides Linux-based cloud machines for this lab. Simply click Start Lab to access your dedicated Linux environment. The provided machine is bare metal with no pre-installed tools, so you will install all required software during the lab exercises.
+
+Task 1: Environment Preparation and Concourse Installation
+Subtask 1.1: Update System and Install Dependencies
+# Update package repositories
+sudo apt update && sudo apt upgrade -y
+
+# Install required packages
+sudo apt install -y wget curl docker.io docker-compose git nano
+
+# Start and enable Docker service
+sudo systemctl start docker
+sudo systemctl enable docker
+
+# Add current user to docker group
+sudo usermod -aG docker $USER
+
+# Apply group changes (logout and login, or use newgrp)
+newgrp docker
+Subtask 1.2: Install Concourse Using Docker Compose
+# Create working directory
+mkdir -p ~/concourse-lab4
+cd ~/concourse-lab4
+
+# Create docker-compose.yml for Concourse
+cat > docker-compose.yml << 'EOF'
+version: '3'
+
+services:
+  concourse-db:
+    image: postgres:13
+    environment:
+      POSTGRES_DB: concourse
+      POSTGRES_USER: concourse_user
+      POSTGRES_PASSWORD: concourse_pass
+    logging:
+      driver: "json-file"
+      options:
+        max-file: "5"
+        max-size: "10m"
+
+  concourse:
+    image: concourse/concourse:7.9.1
+    command: quickstart
+    privileged: true
+    depends_on: [concourse-db]
+    ports: ["8080:8080"]
+    environment:
+      CONCOURSE_POSTGRES_HOST: concourse-db
+      CONCOURSE_POSTGRES_USER: concourse_user
+      CONCOURSE_POSTGRES_PASSWORD: concourse_pass
+      CONCOURSE_POSTGRES_DATABASE: concourse
+      CONCOURSE_EXTERNAL_URL: http://localhost:8080
+      CONCOURSE_ADD_LOCAL_USER: admin:admin
+      CONCOURSE_MAIN_TEAM_LOCAL_USER: admin
+      CONCOURSE_WORKER_BAGGAGECLAIM_DRIVER: overlay
+      CONCOURSE_CLIENT_SECRET: Y29uY291cnNlLXdlYg==
+      CONCOURSE_TSA_CLIENT_SECRET: Y29uY291cnNlLXdvcmtlcg==
+      CONCOURSE_X_FRAME_OPTIONS: allow
+      CONCOURSE_CONTENT_SECURITY_POLICY: "*"
+      CONCOURSE_CLUSTER_NAME: tutorial
+      CONCOURSE_WORKER_RUNTIME: "containerd"
+    logging:
+      driver: "json-file"
+      options:
+        max-file: "5"
+        max-size: "10m"
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
+EOF
+Subtask 1.3: Start Concourse and Install Fly CLI
+# Start Concourse in detached mode
+docker-compose up -d
+
+# Wait for services to be ready (about 2-3 minutes)
+echo "Waiting for Concourse to start..."
+sleep 120
+
+# Check if services are running
+docker-compose ps
+# Download Fly CLI matching the running Concourse version
+curl -L "http://localhost:8080/api/v1/cli?arch=amd64&platform=linux" -o fly
+
+# Make it executable and move to PATH
+chmod +x fly
+sudo mv fly /usr/local/bin/
+
+# Verify installation
+fly --version
+Subtask 1.4: Login to Concourse
+# Target the Concourse instance
+fly -t tutorial login -c http://localhost:8080 -u admin -p admin
+
+# Verify connection
+fly -t tutorial teams
+Deliverable for Task 1: A running Concourse instance reachable at http://localhost:8080, and a successfully authenticated fly CLI target named tutorial. Running fly -t tutorial teams should print a table listing at least the main team.
+
+Task 2: Define and Deploy a Parallel Jobs Pipeline
+Subtask 2.1: Create Project Structure
+# Create project directory structure
+mkdir -p ~/parallel-jobs-lab/pipelines
+cd ~/parallel-jobs-lab
+Subtask 2.2: Create the Parallel Pipeline Configuration
+This pipeline demonstrates the core parallel patterns: a sequential setup job, a fan-out into multiple parallel build jobs, a fan-out into multiple parallel test jobs, and a fan-in job that only runs once every parallel branch succeeds.
+
+cat > pipelines/parallel-jobs-pipeline.yml << 'EOF'
+---
+resources:
+- name: source-code
+  type: git
+  source:
+    uri: https://github.com/concourse/examples.git
+    branch: master
+
+jobs:
+# Sequential job that starts the pipeline
+- name: initialize-pipeline
+  plan:
+  - get: source-code
+    trigger: true
+  - task: setup-environment
+    config:
+      platform: linux
+      image_resource:
+        type: registry-image
+        source:
+          repository: ubuntu
+          tag: "20.04"
+      run:
+        path: bash
+        args:
+        - -c
+        - |
+          echo "=== Pipeline Initialization ==="
+          echo "Pipeline started at: $(date)"
+          echo "Setting up shared resources..."
+          sleep 3
+          echo "Environment initialized successfully"
+
+# Parallel Build Jobs (fan-out from initialize-pipeline)
+- name: build-application
+  plan:
+  - get: source-code
+    passed: [initialize-pipeline]
+    trigger: true
+  - task: build-app
+    config:
+      platform: linux
+      image_resource:
+        type: registry-image
+        source:
+          repository: ubuntu
+          tag: "20.04"
+      run:
+        path: bash
+        args:
+        - -c
+        - |
+          echo "=== Application Build Job ==="
+          echo "Build started at: $(date)"
+          echo "Installing build dependencies..."
+          sleep 5
+          echo "Compiling application code..."
+          sleep 8
+          echo "Build completed successfully at: $(date)"
+
+- name: build-documentation
+  plan:
+  - get: source-code
+    passed: [initialize-pipeline]
+    trigger: true
+  - task: build-docs
+    config:
+      platform: linux
+      image_resource:
+        type: registry-image
+        source:
+          repository: ubuntu
+          tag: "20.04"
+      run:
+        path: bash
+        args:
+        - -c
+        - |
+          echo "=== Documentation Build Job ==="
+          echo "Documentation build started at: $(date)"
+          echo "Generating API documentation..."
+          sleep 6
+          echo "Building user guides..."
+          sleep 5
+          echo "Documentation build completed at: $(date)"
+
+# Parallel Testing Jobs (fan-out from build-application)
+- name: unit-tests
+  plan:
+  - get: source-code
+    passed: [build-application]
+    trigger: true
+  - task: run-unit-tests
+    config:
+      platform: linux
+      image_resource:
+        type: registry-image
+        source:
+          repository: ubuntu
+          tag: "20.04"
+      run:
+        path: bash
+        args:
+        - -c
+        - |
+          echo "=== Unit Testing Job ==="
+          echo "Unit tests started at: $(date)"
+          echo "Running unit test suite..."
+          sleep 10
+          echo "Unit tests completed successfully at: $(date)"
+          echo "All unit tests passed: 15/15"
+
+- name: integration-tests
+  plan:
+  - get: source-code
+    passed: [build-application]
+    trigger: true
+  - task: run-integration-tests
+    config:
+      platform: linux
+      image_resource:
+        type: registry-image
+        source:
+          repository: ubuntu
+          tag: "20.04"
+      run:
+        path: bash
+        args:
+        - -c
+        - |
+          echo "=== Integration Testing Job ==="
+          echo "Integration tests started at: $(date)"
+          echo "Running integration test suite..."
+          sleep 12
+          echo "Integration tests completed successfully at: $(date)"
+          echo "All integration tests passed: 8/8"
+
+- name: security-scan
+  plan:
+  - get: source-code
+    passed: [build-application]
+    trigger: true
+  - task: run-security-scan
+    config:
+      platform: linux
+      image_resource:
+        type: registry-image
+        source:
+          repository: ubuntu
+          tag: "20.04"
+      run:
+        path: bash
+        args:
+        - -c
+        - |
+          echo "=== Security Scanning Job ==="
+          echo "Security scan started at: $(date)"
+          echo "Running vulnerability scans..."
+          sleep 15
+          echo "Security scan completed successfully at: $(date)"
+          echo "No vulnerabilities found"
+
+# Fan-in job: waits for build-documentation and all three test jobs
+- name: prepare-deployment
+  plan:
+  - get: source-code
+    passed: [unit-tests, integration-tests, security-scan]
+    trigger: true
+  - task: deployment-preparation
+    config:
+      platform: linux
+      image_resource:
+        type: registry-image
+        source:
+          repository: ubuntu
+          tag: "20.04"
+      run:
+        path: bash
+        args:
+        - -c
+        - |
+          echo "=== Deployment Preparation Job ==="
+          echo "Deployment preparation started at: $(date)"
+          echo "All parallel jobs completed successfully!"
+          echo "Validating deployment readiness..."
+          sleep 4
+          echo "Build artifacts available"
+          echo "All tests passed"
+          echo "Security scan clean"
+          echo "Deployment preparation completed at: $(date)"
+EOF
+Subtask 2.3: Deploy and Trigger the Pipeline
+cd ~/parallel-jobs-lab
+
+# Set the pipeline
+fly -t tutorial set-pipeline -p parallel-jobs -c pipelines/parallel-jobs-pipeline.yml -n
+
+# Unpause the pipeline
+fly -t tutorial unpause-pipeline -p parallel-jobs
+
+# Verify pipeline is set
+fly -t tutorial pipelines
+
+# Trigger the pipeline manually and wait for it to complete
+fly -t tutorial trigger-job -j parallel-jobs/initialize-pipeline -w
+The -w flag streams build logs to your terminal so you can observe initialize-pipeline complete first, followed by build-application and build-documentation starting concurrently, then the three test jobs starting concurrently once build-application finishes.
+
+Deliverable for Task 2: A pipeline named parallel-jobs visible in fly -t tutorial pipelines with status yes (unpaused). After triggering, fly -t tutorial builds should show separate build entries for build-application and build-documentation with overlapping start times, confirming concurrent execution.
+
+Task 3: Monitor and Analyze Parallel Job Execution
+Subtask 3.1: Check Job Status from the Command Line
+# List all jobs in the pipeline with their latest status
+fly -t tutorial jobs -p parallel-jobs
+Expected output is a table with columns pipeline/job, paused, status, and next build similar to:
+
+pipeline/job                              paused  status     next build
+parallel-jobs/initialize-pipeline         no      succeeded  n/a
+parallel-jobs/build-application           no      succeeded  n/a
+parallel-jobs/build-documentation         no      succeeded  n/a
+parallel-jobs/unit-tests                  no      succeeded  n/a
+parallel-jobs/integration-tests           no      succeeded  n/a
+parallel-jobs/security-scan               no      succeeded  n/a
+parallel-jobs/prepare-deployment          no      succeeded  n/a
+Subtask 3.2: Inspect Build Start Times to Confirm Parallelism
+# List recent builds across the pipeline, most recent first
+fly -t tutorial builds -p parallel-jobs
+Record the start and end timestamps for build-application and build-documentation. Because both jobs list passed: [initialize-pipeline] and no dependency on each other, their time windows should overlap, proving they ran in parallel rather than sequentially.
+
+Subtask 3.3: Compare Sequential Versus Parallel Execution Time
+Create a short analysis script that sums the simulated durations in the pipeline and compares them against the parallel critical path:
+
+cat > analyze-pipeline-performance.sh << 'EOF'
+#!/bin/bash
+set -e
+
+echo "=== Pipeline Performance Analysis ==="
+echo ""
+
+echo "Job durations as defined in the pipeline (approximate, from sleep values):"
+echo "  initialize-pipeline:   3s"
+echo "  build-application:     13s (5s + 8s)"
+echo "  build-documentation:   11s (6s + 5s)"
+echo "  unit-tests:            10s"
+echo "  integration-tests:     12s"
+echo "  security-scan:         15s"
+echo "  prepare-deployment:    4s"
+echo ""
+
+seq_total=$((3 + 13 + 11 + 10 + 12 + 15 + 4))
+build_parallel_max=13   # max(build-application, build-documentation)
+test_parallel_max=15    # max(unit-tests, integration-tests, security-scan)
+parallel_total=$((3 + build_parallel_max + test_parallel_max + 4))
+
+echo "If every job ran one after another (sequential): ${seq_total}s total"
+echo "With the parallel pipeline as designed (critical path): ${parallel_total}s total"
+echo ""
+
+saved=$((seq_total - parallel_total))
+echo "Time saved by running jobs in parallel: ${saved}s"
+echo ""
+echo "Key point: total pipeline time is bounded by the LONGEST job in each"
+echo "parallel group (the critical path), not the sum of all jobs in that group."
+EOF
+
+chmod +x analyze-pipeline-performance.sh
+./analyze-pipeline-performance.sh
+Expected output includes a line such as Time saved by running jobs in parallel: 32s, demonstrating that the parallel critical path (3 + 13 + 15 + 4 = 35s) is significantly shorter than the sequential sum (3 + 13 + 11 + 10 + 12 + 15 + 4 = 68s).
+
+Subtask 3.4: Extend the Pipeline with a Fan-Out and Fan-In Environment Matrix
+To reinforce the pattern with a second, independent example, deploy a small pipeline that fans out into three environment-specific test jobs and fans them back into a single release job.
+
+cat > pipelines/advanced-parallel-pipeline.yml << 'EOF'
+---
+resources:
+- name: source-code
+  type: git
+  source:
+    uri: https://github.com/concourse/examples.git
+    branch: master
+
+jobs:
+# Fan-out pattern: one job triggers multiple parallel jobs
+- name: source-analysis
+  plan:
+  - get: source-code
+    trigger: true
+  - task: analyze-source
+    config:
+      platform: linux
+      image_resource:
+        type: registry-image
+        source:
+          repository: ubuntu
+          tag: "20.04"
+      run:
+        path: bash
+        args:
+        - -c
+        - |
+          echo "=== Source Code Analysis ==="
+          echo "Analyzing source code structure..."
+          sleep 5
+          echo "Code analysis completed"
+
+# Matrix-style parallel jobs for multiple environments (fan-out)
+- name: test-environment-dev
+  plan:
+  - get: source-code
+    passed: [source-analysis]
+    trigger: true
+  - task: test-dev-environment
+    config:
+      platform: linux
+      image_resource:
+        type: registry-image
+        source:
+          repository: ubuntu
+          tag: "20.04"
+      run:
+        path: bash
+        args:
+        - -c
+        - |
+          echo "=== Development Environment Tests ==="
+          echo "Setting up development environment..."
+          sleep 4
+          echo "Running development-specific tests..."
+          sleep 8
+          echo "Development environment tests completed"
+
+- name: test-environment-staging
+  plan:
+  - get: source-code
+    passed: [source-analysis]
+    trigger: true
+  - task: test-staging-environment
+    config:
+      platform: linux
+      image_resource:
+        type: registry-image
+        source:
+          repository: ubuntu
+          tag: "20.04"
+      run:
+        path: bash
+        args:
+        - -c
+        - |
+          echo "=== Staging Environment Tests ==="
+          echo "Setting up staging environment..."
+          sleep 5
+          echo "Running staging-specific tests..."
+          sleep 10
+          echo "Staging environment tests completed"
+
+- name: test-environment-prod
+  plan:
+  - get: source-code
+    passed: [source-analysis]
+    trigger: true
+  - task: test-prod-environment
+    config:
+      platform: linux
+      image_resource:
+        type: registry-image
+        source:
+          repository: ubuntu
+          tag: "20.04"
+      run:
+        path: bash
+        args:
+        - -c
+        - |
+          echo "=== Production-like Environment Tests ==="
+          echo "Setting up production-like environment..."
+          sleep 6
+          echo "Running production validation tests..."
+          sleep 12
+          echo "Production environment tests completed"
+
+# Fan-in pattern: multiple jobs converge into one release job
+- name: generate-release
+  plan:
+  - get: source-code
+    passed: [test-environment-dev, test-environment-staging, test-environment-prod]
+    trigger: true
+  - task: build-release
+    config:
+      platform: linux
+      image_resource:
+        type: registry-image
+        source:
+          repository: ubuntu
+          tag: "20.04"
+      run:
+        path: bash
+        args:
+        - -c
+        - |
+          echo "=== Generate Release Job ==="
+          echo "All environment tests passed, generating release at: $(date)"
+          echo "Dev environment: verified"
+          echo "Staging environment: verified"
+          echo "Production environment: verified"
+          sleep 5
+          echo "Packaging release artifacts..."
+          sleep 5
+          echo "Release generated successfully at: $(date)"
+
+# Final notification job, runs after the release is generated
+- name: notify-release
+  plan:
+  - get: source-code
+    passed: [generate-release]
+    trigger: true
+  - task: send-release-notification
+    config:
+      platform: linux
+      image_resource:
+        type: registry-image
+        source:
+          repository: ubuntu
+          tag: "20.04"
+      run:
+        path: bash
+        args:
+        - -c
+        - |
+          echo "=== Release Notification Job ==="
+          echo "Notifying stakeholders of new release at: $(date)"
+          sleep 3
+          echo "Notification sent successfully"
+EOF
+Deploy and trigger this second pipeline:
+
+fly -t tutorial set-pipeline -p advanced-parallel -c pipelines/advanced-parallel-pipeline.yml -n
+fly -t tutorial unpause-pipeline -p advanced-parallel
+fly -t tutorial trigger-job -j advanced-parallel/source-analysis -w
+Deliverable for Task 3: Output from analyze-pipeline-performance.sh showing a positive time-saved value, plus a successful run of the advanced-parallel pipeline where fly -t tutorial builds -p advanced-parallel shows test-environment-dev, test-environment-staging, and test-environment-prod with overlapping timestamps, followed by generate-release starting only after all three complete.
+
+Expected Outcomes
+A working local Concourse instance running two deployed pipelines, parallel-jobs and advanced-parallel, both fully unpaused and successfully executed
+Command-line evidence (via fly builds and fly jobs) that independent jobs run concurrently while dependent jobs correctly wait using the passed constraint
+A quantified comparison showing that the parallel critical path completes faster than the equivalent sequential sum of job durations
+Troubleshooting
+Symptom: fly login hangs or returns a connection refused error. Diagnostic hint: Check docker-compose ps to confirm both concourse and concourse-db containers show a healthy/running state, and confirm at least 2-3 minutes have passed since docker-compose up -d for Concourse to finish initializing its database schema.
+Symptom: A downstream job (for example prepare-deployment or generate-release) never starts even though its upstream jobs show succeeded. Diagnostic hint: Verify every job name listed in that job's passed: array exactly matches the name: field of the upstream jobs, and confirm the get: source-code step is present in every job in the chain, since Concourse uses shared resource versions to link passed constraints together.
+Conclusion
+In this lab, students installed and configured a local Concourse CI/CD environment using Docker Compose, then designed and deployed two pipelines that demonstrate real parallel job execution patterns: fan-out from a single setup job into multiple concurrent build and test jobs, and fan-in from multiple independent jobs into a single downstream job using the passed constraint. By inspecting build timestamps with the fly CLI and comparing simulated sequential versus parallel execution times, students confirmed that Concourse executes independent jobs concurrently and that overall pipeline duration is bounded by the longest job in each parallel stage rather than the sum of all jobs. These skills translate directly to designing efficient production pipelines; natural next steps include exploring in_parallel step blocks within a single job's plan, tuning worker resource limits to control how many jobs run concurrently, and integrating real build and test tooling in place of the simulated sleep-based tasks used here.
