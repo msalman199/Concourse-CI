@@ -1,0 +1,1021 @@
+Lab 8: Orchestrating a Complete CI/CD Pipeline
+Learning Objectives
+By the end of this lab, you will be able to:
+
+Set up and configure Concourse CI on a single Linux machine
+Design and implement a complete CI/CD pipeline with build, test, and deploy stages
+Integrate Docker containers and Git repositories into your pipeline
+Configure automated triggers for continuous integration and deployment
+Monitor and troubleshoot pipeline execution
+Understand the principles of modern DevOps practices using open-source tools
+Prerequisites
+Before starting this lab, you should have:
+
+Basic understanding of Linux command line operations
+Familiarity with Git version control concepts
+Basic knowledge of Docker containers
+Understanding of software development lifecycle
+Experience with YAML configuration files
+Basic networking concepts (ports, localhost)
+Lab Environment
+Al Nafi provides you with a Linux-based cloud machine for this lab. Simply click Start Lab to access your environment. The provided Linux machine is bare metal with no pre-installed tools, so you will install all required software during the lab exercises.
+
+Important: All tasks in this lab will be performed on a single Linux machine. No additional machines or remote environments are required.
+
+Task 1: Environment Setup and Tool Installation
+Subtask 1.1: Update System and Install Prerequisites
+First, update your system and install essential tools:
+
+# Update package lists
+sudo apt update && sudo apt upgrade -y
+
+# Install essential packages
+sudo apt install -y curl wget git vim unzip software-properties-common apt-transport-https ca-certificates gnupg lsb-release
+
+# Install build tools
+sudo apt install -y build-essential
+Subtask 1.2: Install Docker
+Install Docker Engine for container management:
+
+# Add Docker's official GPG key
+curl -fsSL https://download.docker.com/linux/ubuntu/gpg | sudo gpg --dearmor -o /usr/share/keyrings/docker-archive-keyring.gpg
+
+# Add Docker repository
+echo "deb [arch=$(dpkg --print-architecture) signed-by=/usr/share/keyrings/docker-archive-keyring.gpg] https://download.docker.com/linux/ubuntu $(lsb_release -cs) stable" | sudo tee /etc/apt/sources.list.d/docker.list > /dev/null
+
+# Update package lists and install Docker
+sudo apt update
+sudo apt install -y docker-ce docker-ce-cli containerd.io docker-compose-plugin
+
+# Add current user to docker group
+sudo usermod -aG docker $USER
+
+# Start and enable Docker service
+sudo systemctl start docker
+sudo systemctl enable docker
+
+# Verify Docker installation
+docker --version
+Note: You may need to log out and log back in for the group changes to take effect.
+
+Subtask 1.3: Install Docker Compose
+Install Docker Compose for multi-container applications:
+
+# Download Docker Compose
+sudo curl -L "https://github.com/docker/compose/releases/latest/download/docker-compose-$(uname -s)-$(uname -m)" -o /usr/local/bin/docker-compose
+
+# Make it executable
+sudo chmod +x /usr/local/bin/docker-compose
+
+# Verify installation
+docker-compose --version
+Subtask 1.4: Install Fly CLI for Concourse
+Download and install the Fly CLI tool:
+
+# Create directory for Concourse
+mkdir -p ~/concourse
+cd ~/concourse
+
+# Download Fly CLI (latest version)
+curl -L https://github.com/concourse/concourse/releases/latest/download/fly-$(uname -s | tr '[:upper:]' '[:lower:]')-amd64 -o fly
+
+# Make it executable
+chmod +x fly
+
+# Move to system path
+sudo mv fly /usr/local/bin/
+
+# Verify installation
+fly --version
+Task 2: Setting Up Concourse CI
+Subtask 2.1: Create Concourse Docker Compose Configuration
+Create a Docker Compose file to run Concourse:
+
+# Create Concourse directory
+mkdir -p ~/concourse-lab
+cd ~/concourse-lab
+
+# Create docker-compose.yml file
+cat > docker-compose.yml << 'EOF'
+version: '3.8'
+
+services:
+  concourse-db:
+    image: postgres:13
+    environment:
+      POSTGRES_DB: concourse
+      POSTGRES_USER: concourse_user
+      POSTGRES_PASSWORD: concourse_pass
+    volumes:
+      - concourse_db_data:/var/lib/postgresql/data
+
+  concourse-web:
+    image: concourse/concourse:7.9.1
+    command: web
+    links: [concourse-db]
+    depends_on: [concourse-db]
+    ports: ["8080:8080"]
+    volumes: ["./keys:/concourse-keys"]
+    environment:
+      CONCOURSE_EXTERNAL_URL: http://localhost:8080
+      CONCOURSE_POSTGRES_HOST: concourse-db
+      CONCOURSE_POSTGRES_USER: concourse_user
+      CONCOURSE_POSTGRES_PASSWORD: concourse_pass
+      CONCOURSE_POSTGRES_DATABASE: concourse
+      CONCOURSE_ADD_LOCAL_USER: admin:admin
+      CONCOURSE_MAIN_TEAM_LOCAL_USER: admin
+      CONCOURSE_SESSION_SIGNING_KEY: /concourse-keys/session_signing_key
+      CONCOURSE_TSA_HOST_KEY: /concourse-keys/tsa_host_key
+      CONCOURSE_TSA_AUTHORIZED_KEYS: /concourse-keys/worker_key.pub
+
+  concourse-worker:
+    image: concourse/concourse:7.9.1
+    command: worker
+    privileged: true
+    depends_on: [concourse-web]
+    volumes: 
+      - "./keys:/concourse-keys"
+      - "/var/run/docker.sock:/var/run/docker.sock"
+    environment:
+      CONCOURSE_TSA_HOST: concourse-web:2222
+      CONCOURSE_TSA_PUBLIC_KEY: /concourse-keys/tsa_host_key.pub
+      CONCOURSE_TSA_WORKER_PRIVATE_KEY: /concourse-keys/worker_key
+      CONCOURSE_GARDEN_NETWORK_POOL: "10.254.0.0/22"
+      CONCOURSE_GARDEN_MAX_CONTAINERS: 250
+      CONCOURSE_RUNTIME: containerd
+
+volumes:
+  concourse_db_data:
+EOF
+Subtask 2.2: Generate SSH Keys for Concourse
+Generate the required SSH keys:
+
+# Create keys directory
+mkdir -p keys
+
+# Generate session signing key
+ssh-keygen -t rsa -b 4096 -f ./keys/session_signing_key -N ''
+
+# Generate TSA host key
+ssh-keygen -t rsa -b 4096 -f ./keys/tsa_host_key -N ''
+
+# Generate worker key
+ssh-keygen -t rsa -b 4096 -f ./keys/worker_key -N ''
+
+# Set proper permissions
+chmod 600 keys/*
+Subtask 2.3: Start Concourse Services
+Launch Concourse using Docker Compose:
+
+# Start Concourse services
+docker-compose up -d
+
+# Wait for services to start (about 30 seconds)
+sleep 30
+
+# Check if services are running
+docker-compose ps
+
+# Check logs if needed
+docker-compose logs concourse-web
+Subtask 2.4: Login to Concourse
+Configure and login to your Concourse instance:
+
+# Target your Concourse instance
+fly -t tutorial login -c http://localhost:8080 -u admin -p admin
+
+# Verify connection
+fly -t tutorial teams
+Task 3: Creating a Sample Application
+Subtask 3.1: Create a Sample Node.js Application
+Create a simple web application for our CI/CD pipeline:
+
+# Create project directory
+mkdir -p ~/sample-app
+cd ~/sample-app
+
+# Initialize Git repository
+git init
+
+# Create package.json
+cat > package.json << 'EOF'
+{
+  "name": "sample-cicd-app",
+  "version": "1.0.0",
+  "description": "Sample application for CI/CD pipeline",
+  "main": "app.js",
+  "scripts": {
+    "start": "node app.js",
+    "test": "jest",
+    "dev": "nodemon app.js"
+  },
+  "dependencies": {
+    "express": "^4.18.2"
+  },
+  "devDependencies": {
+    "jest": "^29.5.0",
+    "supertest": "^6.3.3",
+    "nodemon": "^2.0.22"
+  }
+}
+EOF
+
+# Create main application file
+cat > app.js << 'EOF'
+const express = require('express');
+const app = express();
+const port = process.env.PORT || 3000;
+
+app.get('/', (req, res) => {
+  res.json({
+    message: 'Hello from CI/CD Pipeline!',
+    version: '1.0.0',
+    timestamp: new Date().toISOString()
+  });
+});
+
+app.get('/health', (req, res) => {
+  res.json({
+    status: 'healthy',
+    uptime: process.uptime()
+  });
+});
+
+const server = app.listen(port, () => {
+  console.log(`Server running on port ${port}`);
+});
+
+module.exports = { app, server };
+EOF
+
+# Create test file
+cat > app.test.js << 'EOF'
+const request = require('supertest');
+const { app, server } = require('./app');
+
+describe('Sample App', () => {
+  afterAll(() => {
+    server.close();
+  });
+
+  test('GET / should return welcome message', async () => {
+    const response = await request(app).get('/');
+    expect(response.status).toBe(200);
+    expect(response.body.message).toBe('Hello from CI/CD Pipeline!');
+  });
+
+  test('GET /health should return health status', async () => {
+    const response = await request(app).get('/health');
+    expect(response.status).toBe(200);
+    expect(response.body.status).toBe('healthy');
+  });
+});
+EOF
+
+# Create Dockerfile
+cat > Dockerfile << 'EOF'
+FROM node:18-alpine
+
+WORKDIR /app
+
+COPY package*.json ./
+RUN npm ci --only=production
+
+COPY . .
+
+EXPOSE 3000
+
+USER node
+
+CMD ["npm", "start"]
+EOF
+
+# Create .dockerignore
+cat > .dockerignore << 'EOF'
+node_modules
+npm-debug.log
+.git
+.gitignore
+README.md
+Dockerfile
+.dockerignore
+coverage
+.nyc_output
+EOF
+
+# Create README
+cat > README.md << 'EOF'
+# Sample CI/CD Application
+
+A simple Node.js application demonstrating CI/CD pipeline with Concourse CI.
+
+## Features
+- Express.js web server
+- Health check endpoint
+- Unit tests with Jest
+- Docker containerization
+
+## Endpoints
+- `GET /` - Welcome message
+- `GET /health` - Health check
+EOF
+Subtask 3.2: Commit Initial Code
+Add and commit your code to Git:
+
+# Add all files
+git add .
+
+# Configure Git user (if not already configured)
+git config user.email "student@example.com"
+git config user.name "Lab Student"
+
+# Initial commit
+git commit -m "Initial commit: Sample Node.js application"
+
+# Create a simple deployment script
+cat > deploy.sh << 'EOF'
+#!/bin/bash
+echo "Starting deployment process..."
+
+# Build Docker image
+echo "Building Docker image..."
+docker build -t sample-app:latest .
+
+# Stop existing container if running
+echo "Stopping existing container..."
+docker stop sample-app-container 2>/dev/null || true
+docker rm sample-app-container 2>/dev/null || true
+
+# Run new container
+echo "Starting new container..."
+docker run -d --name sample-app-container -p 3000:3000 sample-app:latest
+
+# Verify deployment
+echo "Verifying deployment..."
+sleep 5
+curl -f http://localhost:3000/health || exit 1
+
+echo "Deployment completed successfully!"
+EOF
+
+chmod +x deploy.sh
+
+# Commit deployment script
+git add deploy.sh
+git commit -m "Add deployment script"
+Task 4: Defining the Complete CI/CD Pipeline
+Subtask 4.1: Create Pipeline Configuration
+Create the main pipeline configuration file:
+
+# Go back to Concourse directory
+cd ~/concourse-lab
+
+# Create pipeline configuration
+cat > pipeline.yml << 'EOF'
+resource_types:
+- name: git
+  type: registry-image
+  source:
+    repository: concourse/git-resource
+    tag: latest
+
+resources:
+- name: source-code
+  type: git
+  source:
+    uri: file:///home/ubuntu/sample-app
+    branch: master
+    private_key: |
+      -----BEGIN OPENSSH PRIVATE KEY-----
+      # This will be replaced with actual key content
+      -----END OPENSSH PRIVATE KEY-----
+
+- name: docker-image
+  type: registry-image
+  source:
+    repository: sample-app
+    tag: latest
+
+jobs:
+- name: build-and-test
+  plan:
+  - get: source-code
+    trigger: true
+  - task: run-tests
+    config:
+      platform: linux
+      image_resource:
+        type: registry-image
+        source:
+          repository: node
+          tag: 18-alpine
+      inputs:
+      - name: source-code
+      run:
+        path: sh
+        args:
+        - -c
+        - |
+          cd source-code
+          npm ci
+          npm test
+  - task: build-docker-image
+    privileged: true
+    config:
+      platform: linux
+      image_resource:
+        type: registry-image
+        source:
+          repository: concourse/oci-build-task
+          tag: latest
+      inputs:
+      - name: source-code
+      outputs:
+      - name: image
+      params:
+        CONTEXT: source-code
+      run:
+        path: build
+
+- name: deploy
+  plan:
+  - get: source-code
+    trigger: true
+    passed: [build-and-test]
+  - task: deploy-application
+    config:
+      platform: linux
+      image_resource:
+        type: registry-image
+        source:
+          repository: docker
+          tag: latest
+      inputs:
+      - name: source-code
+      run:
+        path: sh
+        args:
+        - -c
+        - |
+          cd source-code
+          chmod +x deploy.sh
+          ./deploy.sh
+EOF
+Subtask 4.2: Create a Simplified Pipeline for Local Git
+Since we're working on a single machine, let's create a more practical pipeline configuration:
+
+# Create a simplified pipeline that works with local setup
+cat > simple-pipeline.yml << 'EOF'
+jobs:
+- name: build-test-deploy
+  plan:
+  - task: checkout-and-build
+    config:
+      platform: linux
+      image_resource:
+        type: registry-image
+        source:
+          repository: node
+          tag: 18-alpine
+      run:
+        path: sh
+        args:
+        - -c
+        - |
+          # Install git and clone the repository
+          apk add --no-cache git
+          git clone file:///home/ubuntu/sample-app app-source
+          cd app-source
+          
+          echo "=== Installing dependencies ==="
+          npm ci
+          
+          echo "=== Running tests ==="
+          npm test
+          
+          echo "=== Build completed successfully ==="
+
+  - task: docker-build-and-deploy
+    privileged: true
+    config:
+      platform: linux
+      image_resource:
+        type: registry-image
+        source:
+          repository: docker
+          tag: latest
+      run:
+        path: sh
+        args:
+        - -c
+        - |
+          # Install git
+          apk add --no-cache git curl
+          
+          # Clone repository
+          git clone file:///home/ubuntu/sample-app app-source
+          cd app-source
+          
+          echo "=== Building Docker image ==="
+          docker build -t sample-app:pipeline .
+          
+          echo "=== Stopping existing container ==="
+          docker stop sample-app-pipeline 2>/dev/null || true
+          docker rm sample-app-pipeline 2>/dev/null || true
+          
+          echo "=== Deploying new container ==="
+          docker run -d --name sample-app-pipeline -p 3001:3000 sample-app:pipeline
+          
+          echo "=== Verifying deployment ==="
+          sleep 10
+          curl -f http://localhost:3001/health
+          
+          echo "=== Deployment completed successfully ==="
+EOF
+Subtask 4.3: Set Pipeline in Concourse
+Deploy the pipeline to Concourse:
+
+# Set the pipeline
+fly -t tutorial set-pipeline -p sample-cicd -c simple-pipeline.yml
+
+# Unpause the pipeline
+fly -t tutorial unpause-pipeline -p sample-cicd
+
+# Unpause the job
+fly -t tutorial unpause-job -j sample-cicd/build-test-deploy
+Task 5: Triggering and Monitoring the Pipeline
+Subtask 5.1: Manual Pipeline Trigger
+Trigger the pipeline manually to test it:
+
+# Trigger the job manually
+fly -t tutorial trigger-job -j sample-cicd/build-test-deploy
+
+# Watch the job execution
+fly -t tutorial watch -j sample-cicd/build-test-deploy
+Subtask 5.2: Monitor Pipeline Through Web Interface
+Access the Concourse web interface:
+
+Open your web browser
+Navigate to http://localhost:8080
+Login with username: admin, password: admin
+Click on the sample-cicd pipeline
+Observe the pipeline execution and logs
+Subtask 5.3: Create an Automated Trigger Setup
+Create a more advanced pipeline with Git monitoring:
+
+# Create an enhanced pipeline with resource monitoring
+cat > enhanced-pipeline.yml << 'EOF'
+resources:
+- name: app-source
+  type: time
+  source:
+    interval: 2m
+
+jobs:
+- name: continuous-integration
+  plan:
+  - get: app-source
+    trigger: true
+  - task: build-test-deploy
+    config:
+      platform: linux
+      image_resource:
+        type: registry-image
+        source:
+          repository: node
+          tag: 18-alpine
+      run:
+        path: sh
+        args:
+        - -c
+        - |
+          # Install required tools
+          apk add --no-cache git docker curl
+          
+          echo "=== Cloning latest source code ==="
+          git clone file:///home/ubuntu/sample-app app-source
+          cd app-source
+          
+          echo "=== Installing dependencies ==="
+          npm ci
+          
+          echo "=== Running tests ==="
+          npm test
+          
+          echo "=== Tests passed, proceeding with deployment ==="
+
+  - task: deploy
+    privileged: true
+    config:
+      platform: linux
+      image_resource:
+        type: registry-image
+        source:
+          repository: docker
+          tag: latest
+      run:
+        path: sh
+        args:
+        - -c
+        - |
+          # Install git and curl
+          apk add --no-cache git curl
+          
+          # Clone repository
+          git clone file:///home/ubuntu/sample-app app-source
+          cd app-source
+          
+          echo "=== Building Docker image ==="
+          docker build -t sample-app:$(date +%s) .
+          docker tag sample-app:$(date +%s) sample-app:latest
+          
+          echo "=== Deploying application ==="
+          docker stop sample-app-auto 2>/dev/null || true
+          docker rm sample-app-auto 2>/dev/null || true
+          docker run -d --name sample-app-auto -p 3002:3000 sample-app:latest
+          
+          echo "=== Verifying deployment ==="
+          sleep 10
+          curl -f http://localhost:3002/health
+          
+          echo "=== Deployment verification completed ==="
+EOF
+
+# Update the pipeline
+fly -t tutorial set-pipeline -p sample-cicd -c enhanced-pipeline.yml
+
+# Unpause everything
+fly -t tutorial unpause-pipeline -p sample-cicd
+fly -t tutorial unpause-job -j sample-cicd/continuous-integration
+Subtask 5.4: Test the Complete Pipeline
+Make a change to trigger the pipeline:
+
+# Go to sample app directory
+cd ~/sample-app
+
+# Make a small change to the application
+sed -i 's/version: '\''1.0.0'\''/version: '\''1.1.0'\''/' app.js
+
+# Commit the change
+git add app.js
+git commit -m "Update version to 1.1.0"
+
+# The pipeline should automatically detect changes and run
+# Monitor the pipeline execution
+fly -t tutorial watch -j sample-cicd/continuous-integration
+Task 6: Pipeline Verification and Testing
+Subtask 6.1: Verify Application Deployment
+Check if your application is running correctly:
+
+# Check running containers
+docker ps
+
+# Test the deployed application
+curl http://localhost:3002/
+curl http://localhost:3002/health
+
+# Check application logs
+docker logs sample-app-auto
+Subtask 6.2: Pipeline Status and Logs
+Monitor pipeline execution:
+
+# Check pipeline status
+fly -t tutorial pipelines
+
+# Get job history
+fly -t tutorial builds -j sample-cicd/continuous-integration
+
+# View specific build logs (replace BUILD_ID with actual ID)
+fly -t tutorial watch -b BUILD_ID
+Subtask 6.3: Test Pipeline Failure Handling
+Introduce a test failure to see how the pipeline handles it:
+
+# Go to sample app directory
+cd ~/sample-app
+
+# Modify test to fail
+sed -i 's/Hello from CI\/CD Pipeline!/Wrong Message/' app.test.js
+
+# Commit the failing test
+git add app.test.js
+git commit -m "Introduce failing test"
+
+# Watch the pipeline fail
+fly -t tutorial watch -j sample-cicd/continuous-integration
+
+# Fix the test
+sed -i 's/Wrong Message/Hello from CI\/CD Pipeline!/' app.test.js
+git add app.test.js
+git commit -m "Fix failing test"
+Task 7: Advanced Pipeline Features
+Subtask 7.1: Add Notifications and Reporting
+Create a pipeline with better reporting:
+
+# Create a comprehensive pipeline with notifications
+cat > final-pipeline.yml << 'EOF'
+resources:
+- name: source-timer
+  type: time
+  source:
+    interval: 3m
+
+jobs:
+- name: full-cicd-pipeline
+  plan:
+  - get: source-timer
+    trigger: true
+  
+  - task: preparation
+    config:
+      platform: linux
+      image_resource:
+        type: registry-image
+        source:
+          repository: alpine
+          tag: latest
+      run:
+        path: sh
+        args:
+        - -c
+        - |
+          echo "=== CI/CD Pipeline Started ==="
+          echo "Timestamp: $(date)"
+          echo "Pipeline: full-cicd-pipeline"
+          echo "================================"
+
+  - task: source-checkout-and-test
+    config:
+      platform: linux
+      image_resource:
+        type: registry-image
+        source:
+          repository: node
+          tag: 18-alpine
+      run:
+        path: sh
+        args:
+        - -c
+        - |
+          apk add --no-cache git
+          
+          echo "=== Checking out source code ==="
+          git clone file:///home/ubuntu/sample-app source
+          cd source
+          
+          echo "=== Installing dependencies ==="
+          npm ci
+          
+          echo "=== Running unit tests ==="
+          npm test
+          
+          echo "=== Code quality checks passed ==="
+
+  - task: build-and-package
+    privileged: true
+    config:
+      platform: linux
+      image_resource:
+        type: registry-image
+        source:
+          repository: docker
+          tag: latest
+      run:
+        path: sh
+        args:
+        - -c
+        - |
+          apk add --no-cache git
+          
+          echo "=== Building application ==="
+          git clone file:///home/ubuntu/sample-app source
+          cd source
+          
+          BUILD_NUMBER=$(date +%Y%m%d%H%M%S)
+          echo "Build Number: $BUILD_NUMBER"
+          
+          docker build -t sample-app:$BUILD_NUMBER .
+          docker tag sample-app:$BUILD_NUMBER sample-app:latest
+          
+          echo "=== Docker image built successfully ==="
+
+  - task: deploy-to-production
+    privileged: true
+    config:
+      platform: linux
+      image_resource:
+        type: registry-image
+        source:
+          repository: docker
+          tag: latest
+      run:
+        path: sh
+        args:
+        - -c
+        - |
+          apk add --no-cache git curl
+          
+          echo "=== Deploying to production ==="
+          git clone file:///home/ubuntu/sample-app source
+          cd source
+          
+          # Stop existing production container
+          docker stop sample-app-prod 2>/dev/null || true
+          docker rm sample-app-prod 2>/dev/null || true
+          
+          # Deploy new version
+          docker run -d --name sample-app-prod -p 3003:3000 sample-app:latest
+          
+          echo "=== Running deployment verification ==="
+          sleep 15
+          
+          # Health check
+          if curl -f http://localhost:3003/health; then
+            echo "=== Deployment successful ==="
+            echo "Application is running on port 3003"
+          else
+            echo "=== Deployment failed ==="
+            exit 1
+          fi
+
+  - task: post-deployment-tests
+    config:
+      platform: linux
+      image_resource:
+        type: registry-image
+        source:
+          repository: alpine
+          tag: latest
+      run:
+        path: sh
+        args:
+        - -c
+        - |
+          apk add --no-cache curl
+          
+          echo "=== Running post-deployment tests ==="
+          
+          # Test main endpoint
+          if curl -f http://localhost:3003/; then
+            echo "✓ Main endpoint test passed"
+          else
+            echo "✗ Main endpoint test failed"
+            exit 1
+          fi
+          
+          # Test health endpoint
+          if curl -f http://localhost:3003/health; then
+            echo "✓ Health endpoint test passed"
+          else
+            echo "✗ Health endpoint test failed"
+            exit 1
+          fi
+          
+          echo "=== All post-deployment tests passed ==="
+          echo "=== CI/CD Pipeline completed successfully ==="
+
+on_failure:
+  task: failure-notification
+  config:
+    platform: linux
+    image_resource:
+      type: registry-image
+      source:
+        repository: alpine
+        tag: latest
+    run:
+      path: sh
+      args:
+      - -c
+      - |
+        echo "=== PIPELINE FAILURE DETECTED ==="
+        echo "Timestamp: $(date)"
+        echo "Pipeline: full-cicd-pipeline"
+        echo "Please check the logs for details"
+        echo "================================"
+EOF
+
+# Deploy the final pipeline
+fly -t tutorial set-pipeline -p sample-cicd -c final-pipeline.yml
+fly -t tutorial unpause-pipeline -p sample-cicd
+fly -t tutorial unpause-job -j sample-cicd/full-cicd-pipeline
+Subtask 7.2: Monitor the Complete Pipeline
+Watch the full pipeline execution:
+
+# Trigger the complete pipeline
+fly -t tutorial trigger-job -j sample-cicd/full-cicd-pipeline
+
+# Watch execution
+fly -t tutorial watch -j sample-cicd/full-cicd-pipeline
+
+# Check all running applications
+docker ps | grep sample-app
+
+# Test all deployed versions
+echo "Testing different deployments:"
+curl http://localhost:3001/health 2>/dev/null && echo "Port 3001: OK" || echo "Port 3001: Not running"
+curl http://localhost:3002/health 2>/dev/null && echo "Port 3002: OK" || echo "Port 3002: Not running"
+curl http://localhost:3003/health 2>/dev/null && echo "Port 3003: OK" || echo "Port 3003: Not running"
+Troubleshooting Tips
+Common Issues and Solutions
+Issue 1: Docker permission denied
+
+# Solution: Add user to docker group and restart session
+sudo usermod -aG docker $USER
+# Log out and log back in
+Issue 2: Concourse services not starting
+
+# Check Docker Compose logs
+cd ~/concourse-lab
+docker-compose logs
+
+# Restart services
+docker-compose down
+docker-compose up -d
+Issue 3: Pipeline fails to access Git repository
+
+# Ensure Git repository exists and has commits
+cd ~/sample-app
+git status
+git log --oneline
+Issue 4: Port conflicts
+
+# Check what's using the ports
+sudo netstat -tlnp | grep :8080
+sudo netstat -tlnp | grep :3000
+
+# Stop conflicting services
+docker stop $(docker ps -q)
+Issue 5: Pipeline not triggering
+
+# Check pipeline status
+fly -t tutorial pipelines
+
+# Manually trigger
+fly -t tutorial trigger-job -j sample-cicd/full-cicd-pipeline
+Verification Commands
+Use these commands to verify your setup:
+
+# Check all services
+echo "=== Service Status ==="
+docker-compose -f ~/concourse-lab/docker-compose.yml ps
+
+# Check Concourse connectivity
+echo "=== Concourse Status ==="
+fly -t tutorial workers
+
+# Check pipelines
+echo "=== Pipeline Status ==="
+fly -t tutorial pipelines
+
+# Check running applications
+echo "=== Running Applications ==="
+docker ps --format "table {{.Names}}\t{{.Ports}}\t{{.Status}}"
+
+# Test applications
+echo "=== Application Tests ==="
+for port in 3001 3002 3003; do
+  if curl -s http://localhost:$port/health > /dev/null; then
+    echo "Port $port: Application running"
+  else
+    echo "Port $port: No application"
+  fi
+done
+Conclusion
+Congratulations! You have successfully completed Lab 8: Orchestrating a Complete CI/CD Pipeline. In this comprehensive lab, you have accomplished the following:
+
+Key Achievements:
+
+Infrastructure Setup: You installed and configured Concourse CI, Docker, and all necessary tools on a single Linux machine, demonstrating how modern DevOps tools can be orchestrated locally.
+
+Complete CI/CD Pipeline: You created a full-featured pipeline that includes:
+
+Build Stage: Automated dependency installation and code compilation
+Test Stage: Automated unit testing with failure detection
+Deploy Stage: Containerized application deployment with health checks
+Docker Integration: You successfully integrated Docker containers throughout the pipeline, from building images to deploying applications, showcasing containerization best practices.
+
+Git Integration: You implemented version control integration that allows the pipeline to respond to code changes and maintain deployment history.
+
+Automated Triggers: You configured both manual and automatic pipeline triggers, demonstrating how CI/CD systems can respond to various events.
+
+Monitoring and Verification: You learned to monitor pipeline execution, interpret logs, and verify successful deployments through both command-line tools and web interfaces.
+
+Why This Matters:
+
+This lab represents real-world DevOps practices that are essential in modern software development. The skills you've learned here directly apply to:
+
+Enterprise Development: Large organizations use similar CI/CD pipelines to manage hundreds of applications
+Quality Assurance: Automated testing prevents bugs from reaching production
+Deployment Reliability: Containerized deployments ensure consistency across environments
+Team Collaboration: CI/CD pipelines enable multiple developers to work together efficiently
+Rapid Delivery: Automated processes allow for faster, more frequent releases
+Next Steps:
+
+You now have a solid foundation in CI/CD orchestration. Consider exploring:
+
+Advanced pipeline patterns like blue-green deployments
+Integration with cloud platforms
+Security scanning in pipelines
+Multi-environment deployment strategies
+Pipeline as Code practices
+The complete CI/CD pipeline you've built serves as a template that can be adapted for various projects and technologies, making you well-prepared for modern DevOps challenges.
