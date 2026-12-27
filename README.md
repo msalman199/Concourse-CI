@@ -10,3 +10,4 @@ This is a simple Python application used to demonstrate Concourse CI integration
 ## Running Tests
 ```bash
 python3 test_app.py
+# Test change
