@@ -1,0 +1,98 @@
+resources:
+  - name: source-code
+    type: git
+    source:
+      uri: file:///home/ubuntu/docker-pipeline-lab.git
+      branch: main
+
+  - name: docker-image
+    type: docker-image
+    source:
+      repository: localhost:5000/my-app
+      tag: latest
+      insecure_registries: ["localhost:5000"]
+
+  - name: docker-image-versioned
+    type: docker-image
+    source:
+      repository: localhost:5000/my-app
+      tag: v1.0.0
+      insecure_registries: ["localhost:5000"]
+
+jobs:
+  - name: test-and-build
+    plan:
+      - get: source-code
+        trigger: true
+      - task: run-tests
+        config:
+          platform: linux
+          image_resource:
+            type: docker-image
+            source:
+              repository: node
+              tag: 18-alpine
+          inputs:
+            - name: source-code
+          run:
+            path: sh
+            args:
+              - -c
+              - |
+                cd source-code
+                echo "Installing dependencies..."
+                npm install
+                echo "Running tests..."
+                npm test
+                echo "All tests passed!"
+
+  - name: build-and-push-latest
+    plan:
+      - get: source-code
+        trigger: true
+        passed: [test-and-build]
+      - put: docker-image
+        params:
+          build: source-code
+          dockerfile: source-code/Dockerfile
+          tag_as_latest: true
+
+  - name: build-and-push-versioned
+    plan:
+      - get: source-code
+        trigger: true
+        passed: [test-and-build]
+      - put: docker-image-versioned
+        params:
+          build: source-code
+          dockerfile: source-code/Dockerfile
+
+  - name: integration-test
+    plan:
+      - get: docker-image
+        trigger: true
+        passed: [build-and-push-latest]
+      - task: test-container
+        privileged: true
+        config:
+          platform: linux
+          image_resource:
+            type: docker-image
+            source:
+              repository: docker
+              tag: latest
+          run:
+            path: sh
+            args:
+              - -c
+              - |
+                echo "Pulling and testing the built image..."
+                docker pull localhost:5000/my-app:latest
+                docker run -d --name test-container -p 3002:3000 localhost:5000/my-app:latest
+                sleep 10
+                echo "Testing application endpoints..."
+                curl -f http://localhost:3002/ && echo "Root endpoint test passed"
+                curl -f http://localhost:3002/health && echo "Health endpoint test passed"
+                docker stop test-container
+                docker rm test-container
+                echo "Integration tests completed successfully!"
