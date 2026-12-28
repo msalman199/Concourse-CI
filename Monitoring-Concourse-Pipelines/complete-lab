@@ -1,0 +1,383 @@
+Lab 12: Monitoring Concourse Pipelines
+Lab Objectives
+By the end of this lab, students will be able to:
+
+Install and configure Concourse CI on a single Linux machine using Docker Compose
+Create and deploy sample pipelines for monitoring purposes
+Navigate and utilize the Concourse web UI and fly CLI to monitor pipeline execution
+Set up webhook notifications for job success and failure events
+Perform basic health checks and troubleshoot common pipeline monitoring issues
+Prerequisites
+Before starting this lab, students should have:
+
+Basic understanding of CI/CD concepts and terminology
+Familiarity with Linux command line operations
+Knowledge of YAML syntax and structure
+Basic understanding of Docker containers
+Required tools for this lab (installation commands are provided in Task 1):
+
+Docker and Docker Compose
+Concourse fly CLI (matching the Concourse server version deployed)
+curl
+Node.js (for a lightweight webhook receiver used in Task 2)
+Lab Environment
+This lab uses a Linux machine (bare metal or VM) with no pre-installed tools. All required components are installed during the lab exercises. All work is done in an isolated, self-owned practice environment â�� do not point any of these tools at systems you do not own or have explicit authorization to test.
+
+Task 1: Deploy Concourse CI and Create a Monitoring Pipeline
+Step 1.1: Install Docker and Docker Compose
+# Update package repositories
+sudo apt update
+
+# Install Docker and Docker Compose plugin, plus curl
+sudo apt install -y docker.io docker-compose-plugin curl
+
+# Start and enable Docker service
+sudo systemctl start docker
+sudo systemctl enable docker
+
+# Add current user to the docker group so you can run docker without sudo
+sudo usermod -aG docker $USER
+
+# Apply the new group membership in this shell session
+newgrp docker
+
+# Verify installation
+docker --version
+docker compose version
+Expected result: both commands print version numbers with no errors.
+
+Step 1.2: Deploy Concourse with Docker Compose
+Concourse ships an official quickstart Compose file. Download it directly rather than hand-writing the service definitions, since the exact keys required (TSA host key, worker key, session signing key) are version-sensitive and easy to get wrong.
+
+mkdir -p ~/concourse-lab
+cd ~/concourse-lab
+
+# Download the official Concourse docker-compose quickstart file
+curl -O https://raw.githubusercontent.com/concourse/concourse/master/docker-compose.yml
+
+# Start Concourse (web, worker, and postgres containers)
+docker compose up -d
+
+# Wait for services to initialize
+sleep 30
+
+# Confirm all three containers are running
+docker compose ps
+Expected result: docker compose ps shows three services (concourse-db-1 or similar, concourse-1, and a worker) all in an Up/running state. If Concourse combines web and worker into a single concourse service (as in the current quickstart file), you will see two containers total (db + concourse) â�� this is normal for the quickstart configuration.
+
+Step 1.3: Install the fly CLI
+Rather than hardcoding a version-specific download URL, fetch the CLI directly from your running Concourse instance, which guarantees version compatibility.
+
+# Download fly CLI matching your running Concourse server
+curl -L 'http://localhost:8080/api/v1/cli?arch=amd64&platform=linux' -o fly
+
+chmod +x fly
+sudo mv fly /usr/local/bin/fly
+
+# Verify installation
+fly --version
+Expected result: a version string is printed, e.g. 7.x.x.
+
+Step 1.4: Log In and Deploy a Sample Pipeline
+# Log into the Concourse instance (default quickstart credentials)
+fly -t tutorial login -c http://localhost:8080 -u test -p test
+
+# Confirm the connection
+fly -t tutorial teams
+Expected result: fly -t tutorial teams lists at least the main team.
+
+Now create a sample pipeline with a passing job and a deliberately failing job so you have both success and failure events to monitor later.
+
+mkdir -p ~/concourse-lab/pipelines
+cd ~/concourse-lab/pipelines
+
+cat > monitoring-pipeline.yml << 'EOF'
+jobs:
+- name: hello-world-job
+  public: true
+  plan:
+  - task: hello-world
+    config:
+      platform: linux
+      image_resource:
+        type: registry-image
+        source:
+          repository: busybox
+      run:
+        path: sh
+        args:
+        - -c
+        - |
+          echo "Hello World from Concourse!"
+          date
+
+- name: failing-job
+  public: true
+  plan:
+  - task: intentional-failure
+    config:
+      platform: linux
+      image_resource:
+        type: registry-image
+        source:
+          repository: busybox
+      run:
+        path: sh
+        args:
+        - -c
+        - |
+          echo "This job fails intentionally for monitoring demonstration"
+          exit 1
+EOF
+
+# Deploy the pipeline (non-interactive)
+fly -t tutorial set-pipeline -p monitoring-demo -c monitoring-pipeline.yml --non-interactive
+
+# Unpause it so jobs can run
+fly -t tutorial unpause-pipeline -p monitoring-demo
+
+# Confirm it is listed and not paused
+fly -t tutorial pipelines
+Deliverable for Task 1: Output of fly -t tutorial pipelines showing monitoring-demo with paused set to no, and output of docker compose ps showing all Concourse containers running.
+
+Task 2: Monitor Pipeline Execution and Configure Webhook Notifications
+Step 2.1: Trigger Jobs and Observe Them via CLI and Web UI
+cd ~/concourse-lab/pipelines
+
+# Trigger the passing job and wait for it to finish
+fly -t tutorial trigger-job -j monitoring-demo/hello-world-job -w
+
+# Trigger the failing job and wait for it to finish
+fly -t tutorial trigger-job -j monitoring-demo/failing-job -w
+
+# List recent builds for the pipeline's jobs
+fly -t tutorial builds -j monitoring-demo/hello-world-job
+fly -t tutorial builds -j monitoring-demo/failing-job
+Expected result: the -w flag streams live logs to your terminal; hello-world-job ends with succeeded, and failing-job ends with failed (exit code 1). The fly builds output shows a status column with these values.
+
+Open a browser to http://localhost:8080, log in with test/test, and open the monitoring-demo pipeline. Click on each job box to see the build history â�� a green build icon for hello-world-job and a red one for failing-job.
+
+Step 2.2: Build a Webhook Receiver for Job Notifications
+Install Node.js and create a small HTTP server that logs any JSON payload it receives. This stands in for a real alerting endpoint (e.g., Slack or PagerDuty) so you can observe notification delivery safely within the lab environment.
+
+sudo apt install -y nodejs npm
+node --version
+
+mkdir -p ~/concourse-lab/notifications
+cd ~/concourse-lab/notifications
+Create the webhook server as a single complete file:
+
+cat > webhook-server.js << 'EOF'
+const http = require('http');
+const fs = require('fs');
+
+const server = http.createServer((req, res) => {
+    if (req.method === 'POST') {
+        let body = '';
+        req.on('data', chunk => { body += chunk.toString(); });
+        req.on('end', () => {
+            const timestamp = new Date().toISOString();
+            const logEntry = timestamp + ' - Webhook received:\n' + body + '\n\n';
+            fs.appendFileSync('webhook-notifications.log', logEntry);
+            console.log(timestamp + ' - Notification received:');
+            console.log(body);
+            res.writeHead(200, {'Content-Type': 'application/json'});
+            res.end(JSON.stringify({status: 'received', timestamp: timestamp}));
+        });
+    } else {
+        res.writeHead(404, {'Content-Type': 'text/plain'});
+        res.end('Not found');
+    }
+});
+
+const PORT = 3000;
+server.listen(PORT, () => {
+    console.log('Webhook server listening on port ' + PORT);
+});
+EOF
+
+# Start the webhook server in the background and keep its PID for cleanup later
+nohup node webhook-server.js > webhook-server.out 2>&1 &
+echo $! > webhook-server.pid
+sleep 2
+cat webhook-server.pid
+Expected result: webhook-server.out contains Webhook server listening on port 3000, and webhook-server.pid contains a running process ID.
+
+Step 2.3: Add on_success and on_failure Hooks to the Pipeline
+Update the pipeline so each job posts a notification to the webhook receiver. Since the webhook container needs to reach the host machine, use host.docker.internal if your Docker setup supports it, or the host's Docker bridge IP as a fallback. This lab assumes Concourse's worker can reach the host network; if host.docker.internal fails in your environment, substitute your host's IP from ip addr show docker0.
+
+cd ~/concourse-lab/pipelines
+
+cat > notification-pipeline.yml << 'EOF'
+jobs:
+- name: notify-on-success
+  public: true
+  plan:
+  - task: successful-task
+    config:
+      platform: linux
+      image_resource:
+        type: registry-image
+        source:
+          repository: busybox
+      run:
+        path: sh
+        args:
+        - -c
+        - |
+          echo "Task executing successfully..."
+          echo "Task completed."
+    on_success:
+      task: success-notification
+      config:
+        platform: linux
+        image_resource:
+          type: registry-image
+          source:
+            repository: curlimages/curl
+        run:
+          path: sh
+          args:
+          - -c
+          - |
+            curl -s -X POST http://host.docker.internal:3000 \
+              -H "Content-Type: application/json" \
+              -d '{"status":"SUCCESS","job":"notify-on-success","pipeline":"notification-demo"}'
+
+- name: notify-on-failure
+  public: true
+  plan:
+  - task: failing-task
+    config:
+      platform: linux
+      image_resource:
+        type: registry-image
+        source:
+          repository: busybox
+      run:
+        path: sh
+        args:
+        - -c
+        - |
+          echo "Task will fail..."
+          exit 1
+    on_failure:
+      task: failure-notification
+      config:
+        platform: linux
+        image_resource:
+          type: registry-image
+          source:
+            repository: curlimages/curl
+        run:
+          path: sh
+          args:
+          - -c
+          - |
+            curl -s -X POST http://host.docker.internal:3000 \
+              -H "Content-Type: application/json" \
+              -d '{"status":"FAILURE","job":"notify-on-failure","pipeline":"notification-demo"}'
+EOF
+
+fly -t tutorial set-pipeline -p notification-demo -c notification-pipeline.yml --non-interactive
+fly -t tutorial unpause-pipeline -p notification-demo
+Step 2.4: Trigger Jobs and Verify Notifications Were Received
+cd ~/concourse-lab/pipelines
+
+fly -t tutorial trigger-job -j notification-demo/notify-on-success -w
+fly -t tutorial trigger-job -j notification-demo/notify-on-failure -w
+
+# Give the webhook a moment to receive and log the POST requests
+sleep 5
+
+cat ~/concourse-lab/notifications/webhook-notifications.log
+Expected result: webhook-notifications.log contains two entries â�� one JSON body with "status":"SUCCESS" and one with "status":"FAILURE", each with a timestamp.
+
+Deliverable for Task 2: The contents of webhook-notifications.log showing both a SUCCESS and a FAILURE payload, plus a screenshot or copied terminal output of fly -t tutorial builds -j notification-demo/notify-on-success showing a succeeded status.
+
+Task 3: Health Checks and Troubleshooting
+Step 3.1: Write a Health Check Script
+mkdir -p ~/concourse-lab/scripts
+cd ~/concourse-lab/scripts
+
+cat > health-check.sh << 'EOF'
+#!/bin/bash
+
+echo "=== Concourse Health Check ==="
+echo "Check Date: $(date)"
+echo ""
+
+echo "1. Docker Container Status:"
+docker compose -f ~/concourse-lab/docker-compose.yml ps
+echo ""
+
+echo "2. Web UI Connectivity:"
+if curl -s -o /dev/null -w "%{http_code}" http://localhost:8080/api/v1/info | grep -q "200"; then
+    echo "OK: Web UI API reachable at http://localhost:8080"
+else
+    echo "FAIL: Web UI API not reachable"
+fi
+echo ""
+
+echo "3. Fly CLI Connectivity:"
+if fly -t tutorial teams > /dev/null 2>&1; then
+    echo "OK: fly CLI can reach the target"
+else
+    echo "FAIL: fly CLI cannot reach the target (check 'fly -t tutorial login' status)"
+fi
+echo ""
+
+echo "4. Pipeline Status:"
+fly -t tutorial pipelines
+echo ""
+
+echo "5. Webhook Receiver Status:"
+if curl -s -o /dev/null -w "%{http_code}" -X POST http://localhost:3000 -d '{}' | grep -q "200"; then
+    echo "OK: webhook server responding on port 3000"
+else
+    echo "FAIL: webhook server not responding"
+fi
+
+echo ""
+echo "=== Health Check Complete ==="
+EOF
+
+chmod +x health-check.sh
+./health-check.sh
+Expected result: all five checks report OK. If any report FAIL, use the Troubleshooting section below before proceeding.
+
+Step 3.2: Inspect Failed Build Logs
+# Fetch the log of the most recent failing-job build directly
+fly -t tutorial builds -j monitoring-demo/failing-job
+
+# Replace <build-id> below with the ID shown in the previous command's output
+fly -t tutorial watch -j monitoring-demo/failing-job -b <build-id>
+Expected result: the log output ends with exit status 1, confirming the failure is captured and retrievable after the fact â�� this is the core mechanism any external monitoring tool relies on when polling the Concourse API for build status.
+
+Deliverable for Task 3: Full output of health-check.sh with all checks passing, and the retrieved log of one failed build showing its exit status.
+
+Expected Outcomes
+A running Concourse instance with a monitoring pipeline containing both a passing and a failing job, observable through the web UI and fly CLI
+A working webhook receiver that logs SUCCESS and FAILURE notifications triggered by pipeline job hooks
+A repeatable health check script that verifies container status, API connectivity, and notification delivery
+Troubleshooting
+Issue 1: fly login fails with a connection refused or timeout error. Diagnostic hint: Run docker compose ps and check that the Concourse container shows a healthy/running state, then check docker compose logs concourse for startup errors â�� Concourse can take up to a minute to finish database migrations on first start.
+
+Issue 2: Webhook notifications never appear in webhook-notifications.log even though the job succeeds. Diagnostic hint: Check whether host.docker.internal resolves inside the task container by running a manual fly -t tutorial execute with a curl or ping step; on Linux Docker hosts this hostname is not always mapped by default, so you may need to substitute the actual bridge IP from ip addr show docker0.
+
+Conclusion
+In this lab, you deployed Concourse CI using Docker Compose, built and ran pipelines containing both successful and intentionally failing jobs, and monitored their execution through both the fly CLI and the Concourse web UI. You then extended a pipeline with on_success and on_failure hooks that deliver real webhook notifications to a custom Node.js receiver, giving you hands-on experience with the same event-driven pattern used by production alerting integrations. Finally, you built a health check script that verifies container health, API reachability, and notification delivery end to end, which is a practical foundation for troubleshooting CI/CD monitoring issues in real environments.
+
+Before finishing, clean up your lab environment:
+
+# Stop the webhook server
+kill $(cat ~/concourse-lab/notifications/webhook-server.pid)
+
+# Stop and remove the Concourse containers and volumes
+cd ~/concourse-lab
+docker compose down -v
+Reflection questions:
+
+What would need to change in the webhook payload and pipeline hooks if you wanted to notify a real Slack channel instead of a local Node.js server?
+Why is checking build logs after a failure (Step 3.2) more reliable for monitoring than only watching the web UI dashboard in real time?
+How would you extend the health check script to automatically restart a Concourse container that fails its connectivity check?

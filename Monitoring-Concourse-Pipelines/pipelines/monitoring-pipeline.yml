@@ -1,0 +1,36 @@
+jobs:
+- name: hello-world-job
+  public: true
+  plan:
+  - task: hello-world
+    config:
+      platform: linux
+      image_resource:
+        type: registry-image
+        source:
+          repository: busybox
+      run:
+        path: sh
+        args:
+        - -c
+        - |
+          echo "Hello World from Concourse!"
+          date
+
+- name: failing-job
+  public: true
+  plan:
+  - task: intentional-failure
+    config:
+      platform: linux
+      image_resource:
+        type: registry-image
+        source:
+          repository: busybox
+      run:
+        path: sh
+        args:
+        - -c
+        - |
+          echo "This job fails intentionally for monitoring demonstration"
+          exit 1
