@@ -1,0 +1,211 @@
+Lab Material
+Lab: Passing Artifacts Between Tasks in a Concourse CI Pipeline
+Objectives
+Understand how Concourse CI uses task inputs and outputs to move data between steps in a pipeline
+Install and run a local Concourse CI instance using Docker Compose
+Build a single-job pipeline where one task produces an artifact and a second task consumes it
+Verify that artifact data is correctly passed and read across tasks within a job plan
+Prerequisites
+Basic familiarity with Linux command line operations
+Basic understanding of YAML syntax
+Basic knowledge of CI/CD concepts (jobs, tasks, pipelines)
+A Linux machine with sudo access and internet connectivity
+Required tools (installed in Task 1):
+
+sudo apt update
+sudo apt install -y curl docker.io docker-compose
+Task 1: Set Up Concourse CI Locally
+Step 1.1: Install Docker and Start the Docker Service
+sudo apt update
+sudo apt install -y curl docker.io docker-compose
+
+sudo systemctl start docker
+sudo systemctl enable docker
+
+sudo usermod -aG docker $USER
+newgrp docker
+
+docker --version
+docker-compose --version
+Expected result: both commands print version numbers (for example Docker version 24.x and docker-compose version 1.x), confirming Docker is installed and usable without needing sudo for docker commands.
+
+Step 1.2: Start Concourse Using Docker Compose
+Create a working directory and the Compose file for a single-node Concourse instance:
+
+mkdir -p ~/concourse-lab
+cd ~/concourse-lab
+
+cat > docker-compose.yml << 'EOF'
+version: '3'
+
+services:
+  concourse-db:
+    image: postgres:13
+    environment:
+      POSTGRES_DB: concourse
+      POSTGRES_USER: concourse_user
+      POSTGRES_PASSWORD: concourse_pass
+
+  concourse:
+    image: concourse/concourse:7.9.1
+    command: quickstart
+    privileged: true
+    depends_on: [concourse-db]
+    ports: ["8080:8080"]
+    environment:
+      CONCOURSE_POSTGRES_HOST: concourse-db
+      CONCOURSE_POSTGRES_USER: concourse_user
+      CONCOURSE_POSTGRES_PASSWORD: concourse_pass
+      CONCOURSE_POSTGRES_DATABASE: concourse
+      CONCOURSE_EXTERNAL_URL: http://localhost:8080
+      CONCOURSE_ADD_LOCAL_USER: test:test
+      CONCOURSE_MAIN_TEAM_LOCAL_USER: test
+      CONCOURSE_WORKER_BAGGAGECLAIM_DRIVER: overlay
+      CONCOURSE_CLIENT_SECRET: Y29uY291cnNlLXdlYg==
+      CONCOURSE_TSA_CLIENT_SECRET: Y29uY291cnNlLXdvcmtlcg==
+      CONCOURSE_X_FRAME_OPTIONS: allow
+      CONCOURSE_CONTENT_SECURITY_POLICY: "*"
+      CONCOURSE_CLUSTER_NAME: tutorial
+      CONCOURSE_WORKER_RUNTIME: "containerd"
+EOF
+
+docker-compose up -d
+
+echo "Waiting for Concourse to become ready..."
+sleep 30
+docker-compose ps
+Expected result: docker-compose ps shows both concourse-db and concourse containers in the Up state.
+
+Step 1.3: Install Fly CLI and Log In
+curl -L -o fly "http://localhost:8080/api/v1/cli?arch=amd64&platform=linux"
+chmod +x fly
+sudo mv fly /usr/local/bin/
+
+fly --version
+
+fly -t tutorial login -c http://localhost:8080 -u test -p test
+
+fly -t tutorial teams
+Task 1 deliverable: A running Concourse instance reachable at http://localhost:8080, and a successful fly -t tutorial teams command that lists the main team, confirming the CLI is authenticated against your local Concourse.
+
+Task 2: Build a Pipeline That Passes Artifacts Between Tasks
+In Concourse, artifacts are shared between steps within a single job's plan by declaring a task with an outputs entry, and then referencing that same output name as an inputs entry in a later task in the same plan. Concourse automatically copies the output directory into the next task's working directory. (Passing data between separate jobs requires a resource, such as an S3 or git resource, configured with put/get â�� this lab keeps things simple by passing an artifact between two tasks in one job, which needs no external resource at all.)
+
+Step 2.1: Create the Pipeline File
+mkdir -p ~/artifact-demo
+cd ~/artifact-demo
+
+cat > pipeline.yml << 'EOF'
+jobs:
+  - name: build-and-verify
+    plan:
+      - task: generate-build-info
+        config:
+          platform: linux
+          image_resource:
+            type: registry-image
+            source:
+              repository: alpine
+              tag: "3.19"
+          outputs:
+            - name: build-output
+          run:
+            path: /bin/sh
+            args:
+              - -c
+              - |
+                set -e
+                mkdir -p build-output
+                echo "Generating build metadata..."
+                cat > build-output/build-info.json << EOF_INFO
+                {
+                  "version": "1.0.0",
+                  "status": "success"
+                }
+                EOF_INFO
+                echo "myapp binary placeholder" > build-output/myapp.bin
+                echo "Contents of build-output:"
+                ls -la build-output
+
+      - task: verify-build-info
+        config:
+          platform: linux
+          image_resource:
+            type: registry-image
+            source:
+              repository: alpine
+              tag: "3.19"
+          inputs:
+            - name: build-output
+          run:
+            path: /bin/sh
+            args:
+              - -c
+              - |
+                set -e
+                echo "Reading artifact produced by previous task..."
+                if [ ! -f build-output/build-info.json ]; then
+                  echo "ERROR: build-info.json not found"
+                  exit 1
+                fi
+                echo "Found build-info.json:"
+                cat build-output/build-info.json
+                echo ""
+                if [ ! -f build-output/myapp.bin ]; then
+                  echo "ERROR: myapp.bin not found"
+                  exit 1
+                fi
+                echo "Found myapp.bin:"
+                cat build-output/myapp.bin
+                echo "Artifact verification passed."
+EOF
+This pipeline defines one job (build-and-verify) with two tasks. The first task declares outputs: [build-output] and writes two files into that directory. The second task declares inputs: [build-output], so Concourse mounts the exact contents produced by the first task, and the script confirms both files exist and prints them. No resources: section is required because nothing needs to be fetched from or pushed to an external system â�� the artifact only needs to travel from one task to the next inside the same job run.
+
+Step 2.2: Set and Run the Pipeline
+fly -t tutorial set-pipeline -p artifact-demo -c pipeline.yml -n
+
+fly -t tutorial unpause-pipeline -p artifact-demo
+
+fly -t tutorial trigger-job -j artifact-demo/build-and-verify -w
+The -w flag makes trigger-job stream the live build output to your terminal.
+
+Expected result in the terminal output:
+
+Generating build metadata...
+Contents of build-output:
+...
+build-info.json
+myapp.bin
+followed by the second task's output:
+
+Reading artifact produced by previous task...
+Found build-info.json:
+{
+  "version": "1.0.0",
+  "status": "success"
+}
+
+Found myapp.bin:
+myapp binary placeholder
+Artifact verification passed.
+The build should finish with succeeded.
+
+Step 2.3: Confirm the Result From the Command Line
+fly -t tutorial builds -j artifact-demo/build-and-verify
+Expected result: a table showing at least one build for build-and-verify with status succeeded.
+
+Task 2 deliverable: A pipeline named artifact-demo running in your local Concourse with a single successful build of the build-and-verify job, whose logs show the second task reading and printing the exact build-info.json and myapp.bin files created by the first task.
+
+Expected Outcomes
+A working local Concourse CI instance accessible via the Fly CLI
+A pipeline that demonstrates artifact passing between two tasks in one job, without requiring any external resource configuration
+A verified, successful build proving the second task correctly received the first task's output directory as its input
+Troubleshooting
+Error: resource not found when running fly trigger-job or in build logs. Fix: This happens only if a get step references a name not declared under resources:. This lab's pipeline uses only task inputs/outputs, not get/put, so this error should not occur; if you added a get step yourself, remove it or add a matching resources: entry.
+
+Error: pipeline.yml (Line ...): unknown field "image_resource" or task fails to pull the image. Fix: Ensure the Concourse worker has internet access to Docker Hub, and confirm the YAML indentation under image_resource matches the example exactly (2-space indents, type and source nested under it).
+
+Error: fly: command not found after installation. Fix: Confirm the binary was moved correctly: sudo mv fly /usr/local/bin/ and that /usr/local/bin is in your $PATH with echo $PATH.
+
+Conclusion
+In this lab you installed a local Concourse CI instance with Docker Compose, connected to it with the Fly CLI, and built a single-job pipeline that passes an artifact from one task to the next using standard outputs and inputs declarations. By keeping the pipeline to one job and two tasks, you avoided the common mistake of using get steps without matching resource definitions, and instead used the correct, simplest mechanism Concourse provides for sharing files between build steps. You verified the artifact transfer worked by triggering the job and confirming that the second task could read files created by the first. From here, you can extend this pattern to multi-job pipelines by introducing real resources (such as a git or s3 resource) with put and get steps when artifacts genuinely need to move between separate jobs rather than between tasks in the same job.
