@@ -1,0 +1,29 @@
+resources:
+  - name: source-code
+    type: git
+    source:
+      uri: https://github.com/concourse/examples.git
+      branch: main
+
+jobs:
+  - name: build-job
+    plan:
+      - get: source-code
+        trigger: true
+      - task: build-task
+        config:
+          platform: linux
+          image_resource:
+            type: registry-image
+            source:
+              repository: alpine
+              tag: latest
+          inputs:
+            - name: source-code
+          run:
+            path: sh
+            args:
+              - -c
+              - |
+                echo "Build completed successfully!"
+                echo "All tests passed!"

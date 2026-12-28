@@ -1,0 +1,513 @@
+Lab 14: Securing Access with RBAC
+Lab Objectives
+By the end of this lab, students will be able to:
+
+Understand the fundamentals of Role-Based Access Control (RBAC) in Concourse CI
+Configure RBAC authentication and authorization for Concourse pipelines
+Create and manage user roles with specific permissions
+Implement team-based access control for pipeline resources
+Test and validate RBAC implementation to ensure proper security controls
+Troubleshoot common RBAC configuration issues
+Prerequisites
+Before starting this lab, students should have:
+
+Basic understanding of Linux command line operations
+Familiarity with YAML configuration files
+Basic knowledge of CI/CD concepts
+Understanding of user authentication and authorization principles
+Experience with Docker containers (helpful but not required)
+Lab Environment
+Al Nafi provides Linux-based cloud machines for this lab. Simply click Start Lab to access your dedicated Linux machine. The provided machine is bare metal with no pre-installed tools, so you will install all required software during the lab exercises.
+
+Note: All tasks in this lab will be performed on a single Linux machine. No additional machines or remote environments are required.
+
+Task 1: Set up RBAC for Users and Roles
+Subtask 1.1: Install Required Dependencies
+First, we need to install Docker and Docker Compose to run Concourse CI.
+
+# Update system packages
+sudo apt update && sudo apt upgrade -y
+
+# Install Docker
+sudo apt install -y apt-transport-https ca-certificates curl gnupg lsb-release
+curl -fsSL https://download.docker.com/linux/ubuntu/gpg | sudo gpg --dearmor -o /usr/share/keyrings/docker-archive-keyring.gpg
+echo "deb [arch=amd64 signed-by=/usr/share/keyrings/docker-archive-keyring.gpg] https://download.docker.com/linux/ubuntu $(lsb_release -cs) stable" | sudo tee /etc/apt/sources.list.d/docker.list > /dev/null
+sudo apt update
+sudo apt install -y docker-ce docker-ce-cli containerd.io
+
+# Install Docker Compose
+sudo curl -L "https://github.com/docker/compose/releases/download/v2.20.0/docker-compose-$(uname -s)-$(uname -m)" -o /usr/local/bin/docker-compose
+sudo chmod +x /usr/local/bin/docker-compose
+
+# Add current user to docker group
+sudo usermod -aG docker $USER
+newgrp docker
+
+# Verify installations
+docker --version
+docker-compose --version
+Subtask 1.2: Create Concourse Configuration Directory
+# Create working directory for Concourse
+mkdir -p ~/concourse-rbac-lab
+cd ~/concourse-rbac-lab
+
+# Create directories for configuration files
+mkdir -p keys web worker
+Subtask 1.3: Generate SSH Keys for Concourse
+# Generate SSH keys for Concourse components
+ssh-keygen -t rsa -f ./keys/session_signing_key -N ''
+ssh-keygen -t rsa -f ./keys/tsa_host_key -N ''
+ssh-keygen -t rsa -f ./keys/worker_key -N ''
+
+# Copy worker public key for authorization
+cp ./keys/worker_key.pub ./keys/authorized_worker_keys
+Subtask 1.4: Create Docker Compose Configuration
+Create a docker-compose.yml file with RBAC-enabled Concourse setup:
+
+version: '3.8'
+
+services:
+  concourse-db:
+    image: postgres:13
+    environment:
+      POSTGRES_DB: concourse
+      POSTGRES_USER: concourse_user
+      POSTGRES_PASSWORD: concourse_pass
+      PGDATA: /database
+    volumes:
+      - concourse-db-data:/database
+
+  concourse-web:
+    image: concourseCI/concourse:7.9.1
+    command: web
+    links: [concourse-db]
+    depends_on: [concourse-db]
+    ports: ["8080:8080"]
+    volumes: ["./keys:/concourse-keys"]
+    environment:
+      CONCOURSE_SESSION_SIGNING_KEY: /concourse-keys/session_signing_key
+      CONCOURSE_TSA_HOST_KEY: /concourse-keys/tsa_host_key
+      CONCOURSE_TSA_AUTHORIZED_KEYS: /concourse-keys/authorized_worker_keys
+      CONCOURSE_POSTGRES_HOST: concourse-db
+      CONCOURSE_POSTGRES_USER: concourse_user
+      CONCOURSE_POSTGRES_PASSWORD: concourse_pass
+      CONCOURSE_POSTGRES_DATABASE: concourse
+      CONCOURSE_EXTERNAL_URL: http://localhost:8080
+      CONCOURSE_ADD_LOCAL_USER: admin:admin,developer:devpass,viewer:viewpass
+      CONCOURSE_MAIN_TEAM_LOCAL_USER: admin
+      CONCOURSE_MAIN_TEAM_ALLOW_ALL_USERS: "true"
+
+  concourse-worker:
+    image: concourseCI/concourse:7.9.1
+    command: worker
+    privileged: true
+    depends_on: [concourse-web]
+    volumes: ["./keys:/concourse-keys"]
+    links: [concourse-web]
+    stop_signal: SIGUSR2
+    environment:
+      CONCOURSE_WORK_DIR: /worker
+      CONCOURSE_TSA_HOST: concourse-web:2222
+      CONCOURSE_TSA_PUBLIC_KEY: /concourse-keys/tsa_host_key.pub
+      CONCOURSE_TSA_WORKER_PRIVATE_KEY: /concourse-keys/worker_key
+      CONCOURSE_LOG_LEVEL: debug
+      CONCOURSE_GARDEN_LOG_LEVEL: debug
+
+volumes:
+  concourse-db-data:
+Subtask 1.5: Start Concourse with RBAC Configuration
+# Start Concourse services
+docker-compose up -d
+
+# Wait for services to be ready
+echo "Waiting for Concourse to start..."
+sleep 30
+
+# Check if services are running
+docker-compose ps
+
+# Check logs if needed
+docker-compose logs concourse-web
+Subtask 1.6: Install Concourse CLI (fly)
+# Download and install fly CLI
+curl -L https://github.com/concourse/concourse/releases/download/v7.9.1/fly-7.9.1-linux-amd64.tgz -o fly.tgz
+tar -xzf fly.tgz
+sudo mv fly /usr/local/bin/
+chmod +x /usr/local/bin/fly
+
+# Verify installation
+fly --version
+Task 2: Assign Permissions for Different Pipeline Resources
+Subtask 2.1: Login and Create Teams
+# Login as admin user
+fly -t main login -c http://localhost:8080 -u admin -p admin
+
+# Create development team
+fly -t main set-team -n development-team \
+  --local-user developer \
+  --local-user admin
+
+# Create viewer team with limited permissions
+fly -t main set-team -n viewer-team \
+  --local-user viewer
+
+# List all teams
+fly -t main teams
+Subtask 2.2: Create Sample Pipeline for Development Team
+Create a sample pipeline configuration file:
+
+# Create pipeline directory
+mkdir -p pipelines
+
+# Create development pipeline
+cat > pipelines/development-pipeline.yml << 'EOF'
+resources:
+- name: source-code
+  type: git
+  source:
+    uri: https://github.com/concourse/examples.git
+    branch: master
+
+- name: build-output
+  type: registry-image
+  source:
+    repository: alpine
+    tag: latest
+
+jobs:
+- name: build-job
+  plan:
+  - get: source-code
+    trigger: true
+  - task: build-task
+    config:
+      platform: linux
+      image_resource:
+        type: registry-image
+        source:
+          repository: alpine
+          tag: latest
+      inputs:
+      - name: source-code
+      run:
+        path: sh
+        args:
+        - -c
+        - |
+          echo "Building application..."
+          ls -la source-code/
+          echo "Build completed successfully!"
+
+- name: test-job
+  plan:
+  - get: source-code
+    trigger: true
+    passed: [build-job]
+  - task: test-task
+    config:
+      platform: linux
+      image_resource:
+        type: registry-image
+        source:
+          repository: alpine
+          tag: latest
+      inputs:
+      - name: source-code
+      run:
+        path: sh
+        args:
+        - -c
+        - |
+          echo "Running tests..."
+          echo "All tests passed!"
+EOF
+Subtask 2.3: Set Pipeline with Team-Specific Access
+# Login as development team member
+fly -t dev login -c http://localhost:8080 -u developer -p devpass -n development-team
+
+# Set pipeline for development team
+fly -t dev set-pipeline -p development-pipeline -c pipelines/development-pipeline.yml
+
+# Unpause the pipeline
+fly -t dev unpause-pipeline -p development-pipeline
+
+# List pipelines for development team
+fly -t dev pipelines
+Subtask 2.4: Create Production Pipeline with Restricted Access
+# Create production pipeline (admin only)
+cat > pipelines/production-pipeline.yml << 'EOF'
+resources:
+- name: production-source
+  type: git
+  source:
+    uri: https://github.com/concourse/examples.git
+    branch: master
+
+jobs:
+- name: deploy-production
+  plan:
+  - get: production-source
+    trigger: false
+  - task: deploy-task
+    config:
+      platform: linux
+      image_resource:
+        type: registry-image
+        source:
+          repository: alpine
+          tag: latest
+      inputs:
+      - name: production-source
+      run:
+        path: sh
+        args:
+        - -c
+        - |
+          echo "Deploying to production..."
+          echo "Production deployment completed!"
+EOF
+
+# Set production pipeline (admin access only)
+fly -t main set-pipeline -p production-pipeline -c pipelines/production-pipeline.yml
+
+# Unpause production pipeline
+fly -t main unpause-pipeline -p production-pipeline
+Subtask 2.5: Configure Team-Specific Permissions
+# Update development team with specific pipeline permissions
+fly -t main set-team -n development-team \
+  --local-user developer \
+  --local-user admin
+
+# Update viewer team with read-only access
+fly -t main set-team -n viewer-team \
+  --local-user viewer
+
+# Create a restricted team for production access
+fly -t main set-team -n production-team \
+  --local-user admin
+
+# Display team configurations
+fly -t main teams
+Task 3: Test RBAC Implementation
+Subtask 3.1: Test Developer Access
+# Test developer access to development pipeline
+echo "Testing developer access..."
+
+# Login as developer
+fly -t dev-test login -c http://localhost:8080 -u developer -p devpass -n development-team
+
+# List accessible pipelines
+echo "Pipelines accessible to developer:"
+fly -t dev-test pipelines
+
+# Try to trigger development pipeline build
+fly -t dev-test trigger-job -j development-pipeline/build-job
+
+# Check build status
+fly -t dev-test builds
+Subtask 3.2: Test Viewer Access Restrictions
+# Test viewer access limitations
+echo "Testing viewer access restrictions..."
+
+# Login as viewer
+fly -t viewer-test login -c http://localhost:8080 -u viewer -p viewpass -n viewer-team
+
+# Try to list pipelines (should have limited access)
+echo "Pipelines accessible to viewer:"
+fly -t viewer-test pipelines
+
+# Try to trigger a job (should fail)
+echo "Attempting to trigger job as viewer (should fail):"
+fly -t viewer-test trigger-job -j development-pipeline/build-job || echo "Access denied - as expected"
+Subtask 3.3: Test Admin Full Access
+# Test admin full access
+echo "Testing admin full access..."
+
+# Login as admin
+fly -t admin-test login -c http://localhost:8080 -u admin -p admin
+
+# List all pipelines across teams
+echo "All pipelines accessible to admin:"
+fly -t admin-test pipelines
+
+# Trigger production pipeline (admin only)
+fly -t admin-test trigger-job -j production-pipeline/deploy-production
+
+# Check all builds
+fly -t admin-test builds
+Subtask 3.4: Test Cross-Team Access Restrictions
+# Test that developer cannot access production pipeline
+echo "Testing cross-team access restrictions..."
+
+# Try to access production pipeline as developer (should fail)
+fly -t dev-test trigger-job -j production-pipeline/deploy-production || echo "Cross-team access denied - as expected"
+
+# Verify team isolation
+echo "Verifying team isolation..."
+fly -t dev-test teams
+Subtask 3.5: Create RBAC Validation Script
+Create a comprehensive test script to validate RBAC implementation:
+
+cat > validate-rbac.sh << 'EOF'
+#!/bin/bash
+
+echo "=== RBAC Validation Script ==="
+echo
+
+# Test 1: Admin Access
+echo "Test 1: Validating Admin Access"
+fly -t admin-validation login -c http://localhost:8080 -u admin -p admin -n main
+admin_pipelines=$(fly -t admin-validation pipelines | wc -l)
+echo "Admin can see $admin_pipelines pipelines"
+
+# Test 2: Developer Access
+echo "Test 2: Validating Developer Access"
+fly -t dev-validation login -c http://localhost:8080 -u developer -p devpass -n development-team
+dev_pipelines=$(fly -t dev-validation pipelines | wc -l)
+echo "Developer can see $dev_pipelines pipelines"
+
+# Test 3: Viewer Access
+echo "Test 3: Validating Viewer Access"
+fly -t viewer-validation login -c http://localhost:8080 -u viewer -p viewpass -n viewer-team
+viewer_pipelines=$(fly -t viewer-validation pipelines | wc -l)
+echo "Viewer can see $viewer_pipelines pipelines"
+
+# Test 4: Permission Validation
+echo "Test 4: Testing Permission Restrictions"
+echo "Attempting unauthorized access..."
+
+# Developer trying to access main team (should fail)
+if fly -t dev-validation login -c http://localhost:8080 -u developer -p devpass -n main 2>/dev/null; then
+    echo "ERROR: Developer should not access main team"
+else
+    echo "SUCCESS: Developer correctly denied access to main team"
+fi
+
+echo
+echo "=== RBAC Validation Complete ==="
+EOF
+
+chmod +x validate-rbac.sh
+./validate-rbac.sh
+Subtask 3.6: Monitor and Audit RBAC
+# Create audit script for RBAC monitoring
+cat > rbac-audit.sh << 'EOF'
+#!/bin/bash
+
+echo "=== RBAC Audit Report ==="
+echo "Generated on: $(date)"
+echo
+
+# List all teams
+echo "Current Teams:"
+fly -t main teams
+
+echo
+echo "Team Details:"
+
+# Get team information
+for team in main development-team viewer-team production-team; do
+    echo "--- Team: $team ---"
+    fly -t main get-team -n $team 2>/dev/null || echo "Team $team not found"
+    echo
+done
+
+# List all pipelines
+echo "All Pipelines:"
+fly -t main pipelines
+
+echo
+echo "=== Audit Complete ==="
+EOF
+
+chmod +x rbac-audit.sh
+./rbac-audit.sh
+Troubleshooting Tips
+Common Issues and Solutions
+Issue 1: Concourse services not starting
+
+# Check Docker service status
+sudo systemctl status docker
+
+# Restart Docker if needed
+sudo systemctl restart docker
+
+# Check container logs
+docker-compose logs
+Issue 2: Authentication failures
+
+# Verify user credentials in docker-compose.yml
+# Check if users are properly configured in CONCOURSE_ADD_LOCAL_USER
+
+# Reset user passwords if needed
+docker-compose down
+# Edit docker-compose.yml to update passwords
+docker-compose up -d
+Issue 3: Permission denied errors
+
+# Verify team membership
+fly -t main get-team -n <team-name>
+
+# Check user permissions
+fly -t main teams
+
+# Re-create team with correct permissions
+fly -t main set-team -n <team-name> --local-user <username>
+Issue 4: Pipeline access issues
+
+# Verify pipeline exists
+fly -t main pipelines
+
+# Check pipeline permissions
+fly -t main get-pipeline -p <pipeline-name>
+
+# Ensure user is logged into correct team
+fly -t main login -n <team-name>
+Lab Verification
+To verify successful completion of this lab, ensure the following:
+
+RBAC Configuration: Concourse is running with local user authentication
+Team Creation: Multiple teams created with different access levels
+Pipeline Access: Different users have appropriate pipeline access
+Permission Testing: Access restrictions are properly enforced
+Audit Capability: RBAC configuration can be monitored and audited
+Run the final verification:
+
+# Final verification script
+echo "=== Final Lab Verification ==="
+
+# Check Concourse is running
+if curl -s http://localhost:8080 > /dev/null; then
+    echo "✓ Concourse is accessible"
+else
+    echo "✗ Concourse is not accessible"
+fi
+
+# Check teams exist
+team_count=$(fly -t main teams | grep -c "team:")
+echo "✓ $team_count teams configured"
+
+# Check pipelines exist
+pipeline_count=$(fly -t main pipelines | wc -l)
+echo "✓ $pipeline_count pipelines configured"
+
+# Check RBAC is working
+if ./validate-rbac.sh | grep -q "SUCCESS"; then
+    echo "✓ RBAC validation passed"
+else
+    echo "✗ RBAC validation failed"
+fi
+
+echo "=== Verification Complete ==="
+Conclusion
+In this lab, you have successfully implemented Role-Based Access Control (RBAC) for Concourse CI pipelines. You learned how to:
+
+Configure Concourse with local user authentication
+Create teams with different permission levels
+Assign users to appropriate teams based on their roles
+Implement pipeline-level access controls
+Test and validate RBAC implementation
+Monitor and audit access permissions
+Why This Matters: RBAC is crucial for maintaining security in CI/CD environments. It ensures that users only have access to the resources they need for their specific roles, reducing the risk of unauthorized access to sensitive pipelines and production environments. This implementation provides a foundation for enterprise-grade security in continuous integration workflows.
+
+The skills you've developed in this lab are directly applicable to real-world scenarios where multiple teams need different levels of access to CI/CD pipelines, ensuring both security and operational efficiency in software development workflows.
