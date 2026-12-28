@@ -1,0 +1,206 @@
+resources:
+- name: source-code
+  type: git
+  source:
+    uri: https://github.com/concourse/examples.git
+    branch: master
+
+jobs:
+- name: external-service-integration
+  plan:
+  - get: source-code
+    trigger: true
+  - task: call-external-api
+    attempts: 1
+    config:
+      platform: linux
+      image_resource:
+        type: docker-image
+        source:
+          repository: ubuntu
+          tag: "22.04"
+      inputs:
+      - name: source-code
+      run:
+        path: bash
+        args:
+        - -c
+        - |
+          set -uo pipefail
+
+          log() {
+            echo "[$(date '+%Y-%m-%d %H:%M:%S')] $1"
+          }
+
+          # Exponential backoff with jitter. Doubles the delay after
+          # each failed attempt, capped at max_delay, and adds a
+          # small random jitter to avoid synchronized retries.
+          exponential_backoff() {
+            local max_attempts=$1
+            local base_delay=$2
+            local max_delay=$3
+            shift 3
+
+            local attempt=1
+            local delay=$base_delay
+
+            while [ "$attempt" -le "$max_attempts" ]; do
+              log "Attempt $attempt of $max_attempts"
+              if "$@"; then
+                log "Command succeeded on attempt $attempt"
+                return 0
+              fi
+              log "Command failed on attempt $attempt"
+
+              if [ "$attempt" -lt "$max_attempts" ]; then
+                delay=$((delay * 2))
+                if [ "$delay" -gt "$max_delay" ]; then
+                  delay=$max_delay
+                fi
+                jitter=$((RANDOM % (delay / 4 + 1)))
+                actual_delay=$((delay + jitter))
+                log "Waiting ${actual_delay}s before retry..."
+                sleep "$actual_delay"
+              fi
+              attempt=$((attempt + 1))
+            done
+
+            log "Command failed after $max_attempts attempts"
+            return 1
+          }
+
+          # Simulates an external API call that fails roughly one
+          # out of every three times.
+          call_external_api() {
+            log "Calling external API..."
+            if [ $((RANDOM % 3)) -eq 0 ]; then
+              log "API call failed - service unavailable"
+              return 1
+            fi
+            log "API call successful"
+            return 0
+          }
+
+          if exponential_backoff 5 2 30 call_external_api; then
+            log "External service integration completed successfully"
+          else
+            log "Failed to integrate with external service after all retries"
+            exit 1
+          fi
+
+- name: database-migration-with-retries
+  plan:
+  - get: source-code
+    passed: [external-service-integration]
+    trigger: true
+  - task: run-migrations
+    attempts: 1
+    config:
+      platform: linux
+      image_resource:
+        type: docker-image
+        source:
+          repository: ubuntu
+          tag: "22.04"
+      inputs:
+      - name: source-code
+      run:
+        path: bash
+        args:
+        - -c
+        - |
+          set -uo pipefail
+
+          log() {
+            echo "[$(date '+%Y-%m-%d %H:%M:%S')] $1"
+          }
+
+          # Simulates running a single migration. Returns 0 on
+          # success, 1 for a non-retryable error (schema conflict),
+          # and 2 for a retryable transient error.
+          run_migration() {
+            local migration_name=$1
+            log "Running migration: $migration_name"
+
+            local failure_type=$((RANDOM % 4))
+            case $failure_type in
+              0)
+                log "Migration succeeded"
+                return 0
+                ;;
+              1)
+                log "Lock timeout - database busy"
+                return 2
+                ;;
+              2)
+                log "Connection timeout"
+                return 2
+                ;;
+              3)
+                log "Schema conflict - manual intervention required"
+                return 1
+                ;;
+            esac
+          }
+
+          # Retries a single migration with a progressive delay,
+          # but only for retryable errors (exit code 2). A
+          # non-retryable error (exit code 1) stops retries
+          # immediately.
+          retry_migration() {
+            local migration_name=$1
+            local max_attempts=3
+            local attempt=1
+
+            while [ "$attempt" -le "$max_attempts" ]; do
+              log "Migration attempt $attempt of $max_attempts for $migration_name"
+
+              run_migration "$migration_name"
+              local exit_code=$?
+
+              if [ "$exit_code" -eq 0 ]; then
+                log "Migration '$migration_name' completed successfully"
+                return 0
+              elif [ "$exit_code" -eq 1 ]; then
+                log "Non-retryable error encountered - stopping retries"
+                return 1
+              else
+                if [ "$attempt" -lt "$max_attempts" ]; then
+                  log "Retryable error - waiting before retry..."
+                  sleep $((attempt * 5))
+                fi
+              fi
+
+              attempt=$((attempt + 1))
+            done
+
+            log "Migration '$migration_name' failed after $max_attempts attempts"
+            return 1
+          }
+
+          migrations=("create_users_table" "add_indexes" "update_schema")
+
+          for migration in "${migrations[@]}"; do
+            if ! retry_migration "$migration"; then
+              log "Migration '$migration' failed permanently. Aborting remaining migrations."
+              exit 1
+            fi
+          done
+
+          log "All migrations completed successfully"
+    on_failure:
+      task: notify-migration-failure
+      config:
+        platform: linux
+        image_resource:
+          type: docker-image
+          source:
+            repository: ubuntu
+            tag: "22.04"
+        run:
+          path: bash
+          args:
+          - -c
+          - |
+            echo "ALERT: database migration job failed."
+            echo "Review the task log above for the failing migration and error type."
