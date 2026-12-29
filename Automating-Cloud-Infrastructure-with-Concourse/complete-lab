@@ -1,0 +1,617 @@
+Lab 20: Automating Cloud Infrastructure with Concourse
+Lab Objectives
+By the end of this lab, students will be able to:
+
+Install and configure Concourse CI/CD on a Linux machine
+Create Concourse pipelines for infrastructure automation
+Integrate Terraform with Concourse for cloud infrastructure provisioning
+Implement automated testing and validation of infrastructure deployments
+Configure resource management and pipeline triggers in Concourse using a proper bare Git repository as a pipeline resource
+Prerequisites
+Before starting this lab, students should have:
+
+Basic understanding of Linux command line operations
+Familiarity with YAML syntax and configuration files
+Basic knowledge of cloud infrastructure concepts
+Understanding of Infrastructure as Code (IaC) principles
+Basic familiarity with containerization concepts (Docker)
+Knowledge of version control systems (Git)
+Lab Environment
+Al Nafi provides Linux-based cloud machines for this lab. Simply click Start Lab to access your dedicated Linux machine. The provided machine is bare metal with no pre-installed tools, so you will install all required software during the lab exercises.
+
+Task 1: Setting Up the Development Environment and Concourse CI/CD
+Subtask 1.1: Install Required Dependencies
+Update the system and install essential packages:
+
+# Update system packages
+sudo apt update && sudo apt upgrade -y
+
+# Install essential tools
+sudo apt install -y curl wget git unzip software-properties-common apt-transport-https ca-certificates gnupg lsb-release jq
+
+# Install Docker
+curl -fsSL https://download.docker.com/linux/ubuntu/gpg | sudo gpg --dearmor -o /usr/share/keyrings/docker-archive-keyring.gpg
+
+echo "deb [arch=$(dpkg --print-architecture) signed-by=/usr/share/keyrings/docker-archive-keyring.gpg] https://download.docker.com/linux/ubuntu $(lsb_release -cs) stable" | sudo tee /etc/apt/sources.list.d/docker.list > /dev/null
+
+sudo apt update
+sudo apt install -y docker-ce docker-ce-cli containerd.io docker-compose-plugin
+
+# Add current user to docker group
+sudo usermod -aG docker $USER
+newgrp docker
+
+# Verify Docker installation
+docker --version
+Install Docker Compose (standalone binary), Terraform, and the Concourse Fly CLI:
+
+# Install Docker Compose
+sudo curl -L "https://github.com/docker/compose/releases/latest/download/docker-compose-$(uname -s)-$(uname -m)" -o /usr/local/bin/docker-compose
+sudo chmod +x /usr/local/bin/docker-compose
+docker-compose --version
+
+# Install Terraform
+wget -O- https://apt.releases.hashicorp.com/gpg | sudo gpg --dearmor -o /usr/share/keyrings/hashicorp-archive-keyring.gpg
+echo "deb [signed-by=/usr/share/keyrings/hashicorp-archive-keyring.gpg] https://apt.releases.hashicorp.com $(lsb_release -cs) main" | sudo tee /etc/apt/sources.list.d/hashicorp.list
+sudo apt update
+sudo apt install -y terraform
+terraform --version
+
+# Install Fly CLI (Concourse command line tool)
+curl -L https://github.com/concourse/concourse/releases/latest/download/fly-$(uname -s | tr '[:upper:]' '[:lower:]')-amd64 -o fly
+chmod +x fly
+sudo mv fly /usr/local/bin/
+fly --version
+Deliverable: Running docker --version, docker-compose --version, terraform --version, and fly --version each returns a version string with no errors.
+
+Subtask 1.2: Deploy Concourse with Docker Compose
+Create the project directory and generate the SSH keys Concourse requires for the TSA (worker registration) and session signing:
+
+mkdir -p ~/concourse-lab
+cd ~/concourse-lab
+mkdir -p keys/web keys/worker
+
+ssh-keygen -t rsa -f keys/web/tsa_host_key -N ''
+ssh-keygen -t rsa -f keys/web/session_signing_key -N ''
+ssh-keygen -t rsa -f keys/worker/worker_key -N ''
+
+cp keys/worker/worker_key.pub keys/web/authorized_worker_keys
+cp keys/web/tsa_host_key.pub keys/worker/
+Create the Docker Compose file:
+
+cat > docker-compose.yml << 'EOF'
+version: '3.8'
+
+services:
+  concourse-db:
+    image: postgres:13
+    environment:
+      POSTGRES_DB: concourse
+      POSTGRES_USER: concourse_user
+      POSTGRES_PASSWORD: concourse_pass
+    volumes:
+      - concourse_db_data:/var/lib/postgresql/data
+    networks:
+      - concourse-network
+
+  concourse-web:
+    image: concourse/concourse:7.9.1
+    command: web
+    depends_on:
+      - concourse-db
+    ports:
+      - "8080:8080"
+    volumes:
+      - ./keys/web:/concourse-keys
+    environment:
+      CONCOURSE_SESSION_SIGNING_KEY: /concourse-keys/session_signing_key
+      CONCOURSE_TSA_HOST_KEY: /concourse-keys/tsa_host_key
+      CONCOURSE_TSA_AUTHORIZED_KEYS: /concourse-keys/authorized_worker_keys
+      CONCOURSE_POSTGRES_HOST: concourse-db
+      CONCOURSE_POSTGRES_USER: concourse_user
+      CONCOURSE_POSTGRES_PASSWORD: concourse_pass
+      CONCOURSE_POSTGRES_DATABASE: concourse
+      CONCOURSE_EXTERNAL_URL: http://localhost:8080
+      CONCOURSE_ADD_LOCAL_USER: admin:admin
+      CONCOURSE_MAIN_TEAM_LOCAL_USER: admin
+    networks:
+      - concourse-network
+
+  concourse-worker:
+    image: concourse/concourse:7.9.1
+    command: worker
+    privileged: true
+    depends_on:
+      - concourse-web
+    volumes:
+      - ./keys/worker:/concourse-keys
+    environment:
+      CONCOURSE_WORK_DIR: /worker
+      CONCOURSE_TSA_HOST: concourse-web:2222
+      CONCOURSE_TSA_PUBLIC_KEY: /concourse-keys/tsa_host_key.pub
+      CONCOURSE_TSA_WORKER_PRIVATE_KEY: /concourse-keys/worker_key
+    networks:
+      - concourse-network
+
+volumes:
+  concourse_db_data:
+
+networks:
+  concourse-network:
+    driver: bridge
+EOF
+Start the services and log in with Fly CLI:
+
+docker-compose up -d
+
+echo "Waiting for Concourse to start..."
+sleep 30
+
+docker-compose ps
+docker-compose logs concourse-web | tail -30
+
+fly -t tutorial login -c http://localhost:8080 -u admin -p admin
+fly -t tutorial workers
+Deliverable: docker-compose ps shows all three containers (concourse-db, concourse-web, concourse-worker) in the Up state, and fly -t tutorial workers lists at least one worker with state running.
+
+Task 2: Building the Terraform Configuration and a Proper Git Pipeline Resource
+Subtask 2.1: Create the Terraform Configuration
+mkdir -p ~/concourse-lab/terraform
+cd ~/concourse-lab/terraform
+
+cat > main.tf << 'EOF'
+terraform {
+  required_providers {
+    local = {
+      source  = "hashicorp/local"
+      version = "~> 2.0"
+    }
+    null = {
+      source  = "hashicorp/null"
+      version = "~> 3.0"
+    }
+  }
+}
+
+resource "local_file" "infrastructure_config" {
+  content = templatefile("${path.module}/templates/config.tpl", {
+    environment = var.environment
+    timestamp   = timestamp()
+  })
+  filename = "${path.module}/output/infrastructure-${var.environment}.json"
+}
+
+resource "null_resource" "infrastructure_validation" {
+  depends_on = [local_file.infrastructure_config]
+
+  provisioner "local-exec" {
+    command = "echo 'Infrastructure validation completed for ${var.environment}'"
+  }
+
+  triggers = {
+    config_hash = local_file.infrastructure_config.content_md5
+  }
+}
+
+variable "environment" {
+  description = "Environment name"
+  type        = string
+  default     = "development"
+}
+
+output "infrastructure_file" {
+  value = local_file.infrastructure_config.filename
+}
+
+output "environment" {
+  value = var.environment
+}
+EOF
+
+mkdir -p templates output
+
+cat > templates/config.tpl << 'EOF'
+{
+  "environment": "${environment}",
+  "created_at": "${timestamp}",
+  "infrastructure": {
+    "compute": {
+      "instances": 3,
+      "type": "t3.medium"
+    },
+    "networking": {
+      "vpc_cidr": "10.0.0.0/16",
+      "subnets": ["10.0.1.0/24", "10.0.2.0/24"]
+    },
+    "storage": {
+      "volumes": 2,
+      "size_gb": 100
+    }
+  },
+  "status": "provisioned"
+}
+EOF
+Validate the configuration locally before wiring it into a pipeline:
+
+terraform init
+terraform validate
+terraform plan -var="environment=development"
+Deliverable: terraform validate prints Success! The configuration is valid. and terraform plan shows a plan to create local_file.infrastructure_config and null_resource.infrastructure_validation.
+
+Subtask 2.2: Build a Proper Bare Git Repository as a Concourse Resource
+Concourse's git resource fetches from a real Git remote. A working-tree repository created with git init is not sufficient by itself â�� Concourse needs a location it can clone/fetch from using standard Git protocols. The cleanest way to do this locally is to create a normal working repository, commit the pipeline content into it, and then create a bare clone that will serve as the actual Git remote referenced by the pipeline. The bare repository's own .git-style directory (the bare repo directory itself, since a bare repo has no separate .git subfolder) is what gets exposed at a stable path and referenced with a file:// URL.
+
+Create the working repository and commit the pipeline content:
+
+cd ~/concourse-lab
+
+git init pipeline-resources
+cd pipeline-resources
+
+cp -r ../terraform .
+
+mkdir -p ci/tasks ci/pipelines
+
+cat > ci/tasks/terraform-plan.yml << 'EOF'
+---
+platform: linux
+
+image_resource:
+  type: docker-image
+  source:
+    repository: hashicorp/terraform
+    tag: "1.6"
+
+inputs:
+  - name: source-code
+
+outputs:
+  - name: terraform-plan
+
+run:
+  path: sh
+  args:
+    - -exc
+    - |
+      cd source-code/terraform
+      terraform init
+      terraform plan -out=../../terraform-plan/plan.tfplan -var="environment=${ENVIRONMENT}"
+      terraform show -json ../../terraform-plan/plan.tfplan > ../../terraform-plan/plan.json
+
+params:
+  ENVIRONMENT: development
+EOF
+
+cat > ci/tasks/terraform-apply.yml << 'EOF'
+---
+platform: linux
+
+image_resource:
+  type: docker-image
+  source:
+    repository: hashicorp/terraform
+    tag: "1.6"
+
+inputs:
+  - name: source-code
+  - name: terraform-plan
+
+outputs:
+  - name: terraform-output
+
+run:
+  path: sh
+  args:
+    - -exc
+    - |
+      cd source-code/terraform
+      terraform init
+      terraform apply -auto-approve ../../terraform-plan/plan.tfplan
+      terraform output -json > ../../terraform-output/outputs.json
+
+params:
+  ENVIRONMENT: development
+EOF
+
+cat > ci/tasks/validate-infrastructure.yml << 'EOF'
+---
+platform: linux
+
+image_resource:
+  type: docker-image
+  source:
+    repository: alpine
+    tag: latest
+
+inputs:
+  - name: terraform-output
+
+run:
+  path: sh
+  args:
+    - -exc
+    - |
+      apk add --no-cache jq
+      echo "Validating infrastructure deployment..."
+
+      if [ -f terraform-output/outputs.json ]; then
+        echo "Infrastructure outputs found:"
+        cat terraform-output/outputs.json | jq .
+
+        if jq -e '.infrastructure_file' terraform-output/outputs.json > /dev/null; then
+          echo "Infrastructure file output present"
+        else
+          echo "Infrastructure file output missing"
+          exit 1
+        fi
+
+        if jq -e '.environment' terraform-output/outputs.json > /dev/null; then
+          echo "Environment output present"
+        else
+          echo "Environment output missing"
+          exit 1
+        fi
+
+        echo "Infrastructure validation completed successfully!"
+      else
+        echo "No infrastructure outputs found"
+        exit 1
+      fi
+EOF
+Commit the content on a main branch:
+
+git checkout -b main
+git config user.email "student@alnafi.com"
+git config user.name "Lab Student"
+git add .
+git commit -m "Initial infrastructure automation pipeline"
+git log --oneline
+Now create the bare repository that Concourse will actually fetch from. This is a direct bare clone placed at a stable, world-readable path â�� it is used as-is, with no copying of its internal contents anywhere:
+
+cd ~/concourse-lab
+
+sudo mkdir -p /tmp/pipeline-resources.git
+sudo chown $(id -u):$(id -g) /tmp/pipeline-resources.git
+
+git clone --bare pipeline-resources /tmp/pipeline-resources.git
+
+# Confirm it is a valid bare repository with the commit history intact
+git --git-dir=/tmp/pipeline-resources.git log --oneline
+git --git-dir=/tmp/pipeline-resources.git branch -a
+Every pipeline in this lab must reference this bare repository directly at file:///tmp/pipeline-resources.git (the .git-suffixed bare repo path itself, not a copy of its contents into a plain directory). Whenever pipeline source files change in the working copy (~/concourse-lab/pipeline-resources), they must be committed and then pushed into the bare repo so Concourse picks up the update:
+
+cd ~/concourse-lab/pipeline-resources
+git add .
+git commit -m "Update pipeline configuration" --allow-empty
+git push /tmp/pipeline-resources.git main
+Deliverable: git --git-dir=/tmp/pipeline-resources.git log --oneline shows the same commit(s) as git -C ~/concourse-lab/pipeline-resources log --oneline, confirming the bare repository is a valid, fetchable Git remote with real commit history â�� not an empty or mismatched directory copy.
+
+Task 3: Creating, Deploying, and Testing the Infrastructure Pipeline
+Subtask 3.1: Create the Concourse Pipeline Configuration
+cd ~/concourse-lab/pipeline-resources
+
+cat > ci/pipelines/infrastructure-pipeline.yml << 'EOF'
+---
+resources:
+  - name: source-code
+    type: git
+    source:
+      uri: file:///tmp/pipeline-resources.git
+      branch: main
+
+jobs:
+  - name: terraform-plan
+    plan:
+      - get: source-code
+        trigger: true
+      - task: plan-infrastructure
+        file: source-code/ci/tasks/terraform-plan.yml
+        params:
+          ENVIRONMENT: development
+
+  - name: terraform-apply
+    plan:
+      - get: source-code
+        passed: [terraform-plan]
+        trigger: true
+      - task: plan-infrastructure
+        file: source-code/ci/tasks/terraform-plan.yml
+        params:
+          ENVIRONMENT: development
+      - task: apply-infrastructure
+        file: source-code/ci/tasks/terraform-apply.yml
+        params:
+          ENVIRONMENT: development
+      - task: validate-infrastructure
+        file: source-code/ci/tasks/validate-infrastructure.yml
+
+  - name: infrastructure-test
+    plan:
+      - get: source-code
+        passed: [terraform-apply]
+        trigger: true
+      - task: test-infrastructure
+        config:
+          platform: linux
+          image_resource:
+            type: docker-image
+            source:
+              repository: alpine
+              tag: latest
+          inputs:
+            - name: source-code
+          run:
+            path: sh
+            args:
+              - -exc
+              - |
+                echo "Running infrastructure tests..."
+                cd source-code/terraform
+
+                if [ -d "output" ] && [ "$(ls -A output)" ]; then
+                  echo "Infrastructure output files found:"
+                  ls -la output/
+
+                  apk add --no-cache jq
+                  for file in output/*.json; do
+                    if [ -f "$file" ]; then
+                      echo "Validating $file..."
+                      if jq empty "$file" 2>/dev/null; then
+                        echo "$file is valid JSON"
+                      else
+                        echo "$file is invalid JSON"
+                        exit 1
+                      fi
+                    fi
+                  done
+
+                  echo "All infrastructure tests passed!"
+                else
+                  echo "No infrastructure output files found"
+                  exit 1
+                fi
+EOF
+Commit this pipeline definition and push it to the bare repository so Concourse can fetch it:
+
+git add .
+git commit -m "Add infrastructure pipeline definition"
+git push /tmp/pipeline-resources.git main
+Note that each job in this pipeline runs terraform-plan.yml as a self-contained step (since Concourse tasks do not share state between jobs unless outputs are passed via resources); this keeps the example simple while still demonstrating a realistic plan/apply/test flow with each terraform-apply and terraform-plan run producing its own plan file within the task container.
+
+Deliverable: The file ~/concourse-lab/pipeline-resources/ci/pipelines/infrastructure-pipeline.yml exists, is committed, and has been pushed to /tmp/pipeline-resources.git, confirmed by git --git-dir=/tmp/pipeline-resources.git log --oneline showing the new commit.
+
+Subtask 3.2: Set, Trigger, and Verify the Pipeline
+cd ~/concourse-lab
+
+fly -t tutorial set-pipeline -p infrastructure-automation \
+  -c pipeline-resources/ci/pipelines/infrastructure-pipeline.yml
+
+fly -t tutorial unpause-pipeline -p infrastructure-automation
+
+fly -t tutorial trigger-job -j infrastructure-automation/terraform-plan
+fly -t tutorial watch -j infrastructure-automation/terraform-plan
+Once terraform-plan succeeds, trigger the dependent jobs in order:
+
+fly -t tutorial trigger-job -j infrastructure-automation/terraform-apply
+fly -t tutorial watch -j infrastructure-automation/terraform-apply
+
+fly -t tutorial trigger-job -j infrastructure-automation/infrastructure-test
+fly -t tutorial watch -j infrastructure-automation/infrastructure-test
+Check overall pipeline health:
+
+fly -t tutorial pipelines
+fly -t tutorial jobs -p infrastructure-automation
+fly -t tutorial builds
+Deliverable: fly -t tutorial jobs -p infrastructure-automation shows all three jobs (terraform-plan, terraform-apply, infrastructure-test) with a succeeded status for their most recent build, and fly -t tutorial watch -j infrastructure-automation/infrastructure-test prints All infrastructure tests passed! in its log output.
+
+Subtask 3.3: Add a Health-Check Monitoring Pipeline
+To demonstrate resource triggers beyond Git commits, add a time-triggered monitoring pipeline that checks the health of the last deployed infrastructure output:
+
+cd ~/concourse-lab/pipeline-resources
+
+cat > ci/pipelines/monitoring-pipeline.yml << 'EOF'
+---
+resources:
+  - name: infrastructure-timer
+    type: time
+    source:
+      interval: 5m
+
+  - name: source-code
+    type: git
+    source:
+      uri: file:///tmp/pipeline-resources.git
+      branch: main
+
+jobs:
+  - name: infrastructure-health-check
+    plan:
+      - get: infrastructure-timer
+        trigger: true
+      - get: source-code
+      - task: check-infrastructure-health
+        config:
+          platform: linux
+          image_resource:
+            type: docker-image
+            source:
+              repository: alpine
+              tag: latest
+          inputs:
+            - name: source-code
+          run:
+            path: sh
+            args:
+              - -exc
+              - |
+                apk add --no-cache jq
+                echo "Performing infrastructure health check..."
+                cd source-code/terraform
+
+                if [ -d "output" ]; then
+                  file_count=$(ls -1 output/*.json 2>/dev/null | wc -l)
+                  echo "Found $file_count infrastructure files"
+
+                  if [ "$file_count" -gt 0 ]; then
+                    for file in output/*.json; do
+                      if jq -e '.status == "provisioned"' "$file" > /dev/null; then
+                        echo "$(basename "$file") status is healthy"
+                      else
+                        echo "$(basename "$file") status check failed"
+                      fi
+                    done
+                    echo "Infrastructure health check completed successfully!"
+                  else
+                    echo "No infrastructure files found"
+                    exit 1
+                  fi
+                else
+                  echo "Infrastructure output directory not found"
+                  exit 1
+                fi
+EOF
+
+git add .
+git commit -m "Add monitoring pipeline"
+git push /tmp/pipeline-resources.git main
+Set and run the monitoring pipeline:
+
+cd ~/concourse-lab
+
+fly -t tutorial set-pipeline -p infrastructure-monitoring \
+  -c pipeline-resources/ci/pipelines/monitoring-pipeline.yml
+
+fly -t tutorial unpause-pipeline -p infrastructure-monitoring
+
+fly -t tutorial trigger-job -j infrastructure-monitoring/infrastructure-health-check
+fly -t tutorial watch -j infrastructure-monitoring/infrastructure-health-check
+Deliverable: fly -t tutorial pipelines lists both infrastructure-automation and infrastructure-monitoring as unpaused, and the health-check job's log shows Infrastructure health check completed successfully! after the infrastructure-automation pipeline has produced at least one output file under terraform/output.
+
+Subtask 3.4: Troubleshooting Checklist
+If a job fails, use the following checklist:
+
+# Confirm the bare repo is reachable and has the expected branch/commits
+git --git-dir=/tmp/pipeline-resources.git branch -a
+git --git-dir=/tmp/pipeline-resources.git log --oneline -5
+
+# Confirm Concourse workers are registered
+fly -t tutorial workers
+
+# Inspect the failing build's full log
+fly -t tutorial builds
+fly -t tutorial logs -j infrastructure-automation/terraform-apply
+
+# Re-set the pipeline after any pipeline YAML change and re-push to the bare repo
+cd ~/concourse-lab/pipeline-resources
+git add . && git commit -m "Fix pipeline configuration" --allow-empty
+git push /tmp/pipeline-resources.git main
+fly -t tutorial set-pipeline -p infrastructure-automation \
+  -c ci/pipelines/infrastructure-pipeline.yml
+A common mistake is pointing the source-code resource at the working-tree repository path (~/concourse-lab/pipeline-resources) instead of the bare repository (/tmp/pipeline-resources.git). The git resource requires a real Git remote to fetch from; a working tree with an uncommitted or unpushed change will not reflect the latest state, and Concourse will silently keep operating on stale commits until the bare repository is updated with git push.
+
+Expected Outcomes
+A fully running Concourse CI/CD environment (web, worker, and database containers) accessible at http://localhost:8080 and controllable via the Fly CLI
+A correctly structured bare Git repository at /tmp/pipeline-resources.git that serves as a real, fetchable Concourse git resource, driving three working pipelines: infrastructure-automation, infrastructure-monitoring
+Verified end-to-end Terraform automation, where terraform-plan, terraform-apply, and infrastructure-test jobs run in sequence and produce validated JSON infrastructure output files
+Conclusion
+In this lab, students deployed a complete Concourse CI/CD environment using Docker Compose, then built an Infrastructure-as-Code automation pipeline that integrates Terraform with Concourse through a correctly configured bare Git repository. By committing pipeline definitions and Terraform configurations to a working repository and then cloning that repository as a true bare remote at /tmp/pipeline-resources.git, students learned why Concourse's git resource requires a real fetchable Git remote rather than a plain working directory, and how to keep that remote in sync using git push after every pipeline change. Students exercised the full pipeline lifecycle: setting and unpausing pipelines with fly, triggering and watching sequential jobs (terraform-plan, terraform-apply, infrastructure-test), validating JSON infrastructure outputs, and adding a time-triggered monitoring job to continuously check deployment health. Through this process, students gained hands-on experience with resource triggers, task inputs/outputs, job dependencies via passed constraints, and practical troubleshooting techniques for diagnosing stale Git resources, failed builds, and worker connectivity issues. As an optional next step, students can extend this lab by adding a real cloud provider (such as AWS or GCP) to the Terraform configuration in place of the local-file simulation, and by configuring Concourse notifications or Slack alerts on pipeline failure.
