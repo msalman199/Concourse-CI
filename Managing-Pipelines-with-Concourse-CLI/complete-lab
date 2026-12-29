@@ -1,0 +1,531 @@
+Lab 17: Managing Pipelines with Concourse CLI
+Lab Objectives
+By the end of this lab, you will be able to:
+
+Install and configure the Concourse CLI (fly) on a Linux machine
+Set up a local Concourse CI/CD server using Docker Compose
+Create and deploy pipelines using the Concourse CLI
+Trigger pipeline jobs manually from the command line
+Monitor job execution and view logs directly from the terminal
+Manage pipeline lifecycle operations including pausing, unpausing, and destroying pipelines
+Prerequisites
+Before starting this lab, you should have:
+
+Basic understanding of CI/CD concepts and pipelines
+Familiarity with Linux command line operations
+Basic knowledge of YAML file structure
+Understanding of containerization concepts (Docker basics)
+Experience with version control systems (Git)
+Lab Environment
+Al Nafi provides Linux-based cloud machines for this lab. Simply click Start Lab to access your dedicated Linux environment. The provided machine is bare metal with no pre-installed tools, so you will install all required components during the lab exercises.
+
+Task 1: Install and Configure Concourse CLI
+Subtask 1.1: Update System and Install Prerequisites
+First, update your system and install the necessary tools:
+
+# Update package lists
+sudo apt update && sudo apt upgrade -y
+
+# Install required packages
+sudo apt install -y curl wget git docker.io docker-compose
+
+# Start and enable Docker service
+sudo systemctl start docker
+sudo systemctl enable docker
+
+# Add current user to docker group
+sudo usermod -aG docker $USER
+
+# Apply group changes (logout and login, or use newgrp)
+newgrp docker
+
+# Verify Docker installation
+docker --version
+docker-compose --version
+Subtask 1.2: Download and Install Concourse CLI
+Download and install the latest Concourse CLI (fly):
+
+# Create a directory for Concourse CLI
+mkdir -p ~/concourse-lab
+cd ~/concourse-lab
+
+# Download the latest fly CLI for Linux
+curl -L https://github.com/concourse/concourse/releases/latest/download/fly-linux-amd64.tgz -o fly-linux-amd64.tgz
+
+# Extract the CLI
+tar -xzf fly-linux-amd64.tgz
+
+# Make it executable and move to system path
+chmod +x fly
+sudo mv fly /usr/local/bin/
+
+# Verify installation
+fly --version
+Subtask 1.3: Set Up Local Concourse Server
+Create a Docker Compose file to run Concourse locally:
+
+# Create docker-compose.yml for Concourse
+cat > docker-compose.yml << 'EOF'
+version: '3'
+
+services:
+  concourse-db:
+    image: postgres:13
+    environment:
+      POSTGRES_DB: concourse
+      POSTGRES_USER: concourse_user
+      POSTGRES_PASSWORD: concourse_pass
+    logging:
+      driver: "json-file"
+      options:
+        max-file: "5"
+        max-size: "10m"
+
+  concourse:
+    image: concourse/concourse:7.9.1
+    command: quickstart
+    privileged: true
+    depends_on: [concourse-db]
+    ports:
+      - "8080:8080"
+    environment:
+      CONCOURSE_POSTGRES_HOST: concourse-db
+      CONCOURSE_POSTGRES_USER: concourse_user
+      CONCOURSE_POSTGRES_PASSWORD: concourse_pass
+      CONCOURSE_POSTGRES_DATABASE: concourse
+      CONCOURSE_EXTERNAL_URL: http://localhost:8080
+      CONCOURSE_ADD_LOCAL_USER: admin:admin
+      CONCOURSE_MAIN_TEAM_LOCAL_USER: admin
+      CONCOURSE_WORKER_BAGGAGECLAIM_DRIVER: overlay
+      CONCOURSE_CLIENT_SECRET: Y29uY291cnNlLXdlYg==
+      CONCOURSE_TSA_CLIENT_SECRET: Y29uY291cnNlLXdvcmtlcg==
+      CONCOURSE_X_FRAME_OPTIONS: allow
+      CONCOURSE_CONTENT_SECURITY_POLICY: "*"
+      CONCOURSE_CLUSTER_NAME: tutorial
+      CONCOURSE_WORKER_CONTAINERD_DNS_SERVER: "8.8.8.8"
+      CONCOURSE_WORKER_RUNTIME: "containerd"
+    logging:
+      driver: "json-file"
+      options:
+        max-file: "5"
+        max-size: "10m"
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
+EOF
+
+# Start Concourse services
+docker-compose up -d
+
+# Wait for services to be ready
+echo "Waiting for Concourse to start..."
+sleep 30
+
+# Check if services are running
+docker-compose ps
+Subtask 1.4: Configure CLI Target
+Configure the fly CLI to connect to your local Concourse instance:
+
+# Login to Concourse and save target
+fly -t tutorial login -c http://localhost:8080 -u admin -p admin
+
+# Verify the target is configured
+fly targets
+
+# Sync fly CLI with Concourse version
+fly -t tutorial sync
+Task 2: Create and Deploy Pipelines Using CLI
+Subtask 2.1: Create a Simple Pipeline Configuration
+Create a basic pipeline configuration file:
+
+# Create a directory for pipeline configurations
+mkdir -p ~/concourse-lab/pipelines
+cd ~/concourse-lab/pipelines
+
+# Create a simple hello-world pipeline
+cat > hello-world-pipeline.yml << 'EOF'
+jobs:
+- name: hello-world-job
+  public: true
+  plan:
+  - task: hello-world-task
+    config:
+      platform: linux
+      image_resource:
+        type: registry-image
+        source: {repository: ubuntu}
+      run:
+        path: echo
+        args:
+        - "Hello World from Concourse CLI!"
+        - "Current date: $(date)"
+        - "Pipeline executed successfully"
+
+- name: system-info-job
+  public: true
+  plan:
+  - task: system-info-task
+    config:
+      platform: linux
+      image_resource:
+        type: registry-image
+        source: {repository: ubuntu}
+      run:
+        path: sh
+        args:
+        - -exc
+        - |
+          echo "=== System Information ==="
+          uname -a
+          echo "=== Current User ==="
+          whoami
+          echo "=== Current Directory ==="
+          pwd
+          echo "=== Environment Variables ==="
+          env | sort
+          echo "=== Available Commands ==="
+          which echo ls cat grep
+EOF
+Subtask 2.2: Deploy Pipeline Using CLI
+Deploy the pipeline to Concourse using the fly CLI:
+
+# Set the pipeline
+fly -t tutorial set-pipeline -p hello-world -c hello-world-pipeline.yml
+
+# Confirm pipeline creation by typing 'y' when prompted
+
+# Verify pipeline was created
+fly -t tutorial pipelines
+
+# Unpause the pipeline to make it active
+fly -t tutorial unpause-pipeline -p hello-world
+
+# Check pipeline status
+fly -t tutorial pipelines
+Subtask 2.3: Create a More Complex Pipeline with Resources
+Create a pipeline that uses Git resources:
+
+# Create a pipeline with Git resource
+cat > git-pipeline.yml << 'EOF'
+resources:
+- name: tutorial-repo
+  type: git
+  source:
+    uri: https://github.com/concourse/examples.git
+    branch: master
+
+jobs:
+- name: fetch-and-list
+  public: true
+  plan:
+  - get: tutorial-repo
+    trigger: false
+  - task: list-contents
+    config:
+      platform: linux
+      image_resource:
+        type: registry-image
+        source: {repository: ubuntu}
+      inputs:
+      - name: tutorial-repo
+      run:
+        path: sh
+        args:
+        - -exc
+        - |
+          echo "=== Repository Contents ==="
+          ls -la tutorial-repo/
+          echo "=== README Content ==="
+          if [ -f tutorial-repo/README.md ]; then
+            head -20 tutorial-repo/README.md
+          else
+            echo "No README.md found"
+          fi
+          echo "=== File Count ==="
+          find tutorial-repo/ -type f | wc -l
+
+- name: check-yaml-files
+  public: true
+  plan:
+  - get: tutorial-repo
+    trigger: false
+    passed: [fetch-and-list]
+  - task: validate-yaml
+    config:
+      platform: linux
+      image_resource:
+        type: registry-image
+        source: {repository: ubuntu}
+      inputs:
+      - name: tutorial-repo
+      run:
+        path: sh
+        args:
+        - -exc
+        - |
+          echo "=== Searching for YAML files ==="
+          find tutorial-repo/ -name "*.yml" -o -name "*.yaml"
+          echo "=== YAML file count ==="
+          find tutorial-repo/ -name "*.yml" -o -name "*.yaml" | wc -l
+EOF
+
+# Deploy the Git pipeline
+fly -t tutorial set-pipeline -p git-example -c git-pipeline.yml
+
+# Unpause the pipeline
+fly -t tutorial unpause-pipeline -p git-example
+
+# List all pipelines
+fly -t tutorial pipelines
+Task 3: Trigger Pipelines and Monitor Execution from CLI
+Subtask 3.1: Trigger Jobs Manually
+Learn how to trigger individual jobs from the command line:
+
+# Trigger the hello-world job
+fly -t tutorial trigger-job -j hello-world/hello-world-job
+
+# Trigger the system-info job
+fly -t tutorial trigger-job -j hello-world/system-info-job
+
+# Trigger jobs in the git pipeline
+fly -t tutorial trigger-job -j git-example/fetch-and-list
+
+# Wait a moment, then trigger the second job
+sleep 10
+fly -t tutorial trigger-job -j git-example/check-yaml-files
+
+# View all builds across all pipelines
+fly -t tutorial builds
+Subtask 3.2: Monitor Job Execution and View Logs
+Monitor running jobs and view their output:
+
+# Watch the latest build of a specific job
+fly -t tutorial watch -j hello-world/hello-world-job
+
+# View builds for a specific job
+fly -t tutorial builds -j hello-world/hello-world-job
+
+# Get the build number of the latest build
+BUILD_ID=$(fly -t tutorial builds -j hello-world/hello-world-job --count 1 | grep -v "id" | awk '{print $1}' | head -1)
+
+# Watch a specific build by ID
+if [ ! -z "$BUILD_ID" ]; then
+    echo "Watching build ID: $BUILD_ID"
+    fly -t tutorial watch -b $BUILD_ID
+fi
+
+# View logs of completed builds
+fly -t tutorial builds -j git-example/fetch-and-list
+Subtask 3.3: Advanced Pipeline Management
+Learn advanced pipeline management commands:
+
+# Pause a specific job
+fly -t tutorial pause-job -j hello-world/system-info-job
+
+# Check job status
+fly -t tutorial jobs -p hello-world
+
+# Unpause the job
+fly -t tutorial unpause-job -j hello-world/system-info-job
+
+# Pause entire pipeline
+fly -t tutorial pause-pipeline -p git-example
+
+# Check pipeline status
+fly -t tutorial pipelines
+
+# Unpause pipeline
+fly -t tutorial unpause-pipeline -p git-example
+
+# Abort a running build (if any)
+RUNNING_BUILD=$(fly -t tutorial builds | grep "started" | head -1 | awk '{print $1}')
+if [ ! -z "$RUNNING_BUILD" ]; then
+    echo "Aborting build: $RUNNING_BUILD"
+    fly -t tutorial abort-build -b $RUNNING_BUILD
+fi
+Subtask 3.4: Pipeline Information and Debugging
+Use CLI commands to gather information about your pipelines:
+
+# Get detailed information about a pipeline
+fly -t tutorial get-pipeline -p hello-world
+
+# Export pipeline configuration
+fly -t tutorial get-pipeline -p hello-world > exported-hello-world.yml
+
+# Validate pipeline syntax
+fly -t tutorial validate-pipeline -c hello-world-pipeline.yml
+
+# Check pipeline differences
+fly -t tutorial diff-config -c hello-world-pipeline.yml -p hello-world
+
+# View pipeline in JSON format
+fly -t tutorial get-pipeline -p hello-world --json
+
+# List all teams
+fly -t tutorial teams
+
+# Get team information
+fly -t tutorial get-team -n main
+Subtask 3.5: Create a Monitoring Script
+Create a script to monitor pipeline status:
+
+# Create a monitoring script
+cat > monitor-pipelines.sh << 'EOF'
+#!/bin/bash
+
+echo "=== Concourse Pipeline Monitor ==="
+echo "Timestamp: $(date)"
+echo
+
+echo "=== Pipeline Status ==="
+fly -t tutorial pipelines
+echo
+
+echo "=== Recent Builds ==="
+fly -t tutorial builds --count 10
+echo
+
+echo "=== Job Status for hello-world pipeline ==="
+fly -t tutorial jobs -p hello-world
+echo
+
+echo "=== Job Status for git-example pipeline ==="
+fly -t tutorial jobs -p git-example
+echo
+
+echo "=== Active Workers ==="
+fly -t tutorial workers
+echo
+
+echo "Monitor complete at $(date)"
+EOF
+
+# Make script executable
+chmod +x monitor-pipelines.sh
+
+# Run the monitoring script
+./monitor-pipelines.sh
+Task 4: Advanced CLI Operations and Cleanup
+Subtask 4.1: Resource Management
+Learn to work with pipeline resources:
+
+# Check resources in git-example pipeline
+fly -t tutorial resources -p git-example
+
+# Manually check a resource
+fly -t tutorial check-resource -r git-example/tutorial-repo
+
+# View resource versions
+fly -t tutorial resource-versions -r git-example/tutorial-repo
+
+# Pin a resource to a specific version (if versions exist)
+RESOURCE_VERSION=$(fly -t tutorial resource-versions -r git-example/tutorial-repo --count 1 | grep -v "id" | awk '{print $1}' | head -1)
+if [ ! -z "$RESOURCE_VERSION" ]; then
+    echo "Pinning resource to version: $RESOURCE_VERSION"
+    fly -t tutorial pin-resource -r git-example/tutorial-repo -v $RESOURCE_VERSION
+fi
+
+# Unpin the resource
+fly -t tutorial unpin-resource -r git-example/tutorial-repo
+Subtask 4.2: Team and User Management
+Explore team management capabilities:
+
+# List current user info
+fly -t tutorial userinfo
+
+# List team members
+fly -t tutorial get-team -n main
+
+# Check authentication
+fly -t tutorial status
+
+# Test connection
+fly -t tutorial workers
+Subtask 4.3: Cleanup and Pipeline Destruction
+Clean up the lab environment:
+
+# Pause all pipelines before cleanup
+fly -t tutorial pause-pipeline -p hello-world
+fly -t tutorial pause-pipeline -p git-example
+
+# View final pipeline status
+fly -t tutorial pipelines
+
+# Destroy pipelines (this will prompt for confirmation)
+echo "Destroying hello-world pipeline..."
+fly -t tutorial destroy-pipeline -p hello-world
+
+echo "Destroying git-example pipeline..."
+fly -t tutorial destroy-pipeline -p git-example
+
+# Verify pipelines are removed
+fly -t tutorial pipelines
+
+# Logout from target
+fly -t tutorial logout
+
+# Stop Concourse services
+cd ~/concourse-lab
+docker-compose down
+
+# Clean up Docker resources
+docker system prune -f
+
+echo "Lab cleanup completed successfully!"
+Troubleshooting Tips
+Common Issues and Solutions
+Issue: Concourse web interface not accessible
+
+# Check if services are running
+docker-compose ps
+
+# Check logs
+docker-compose logs concourse
+
+# Restart services if needed
+docker-compose restart
+Issue: fly CLI connection problems
+
+# Check target configuration
+fly targets
+
+# Re-login if needed
+fly -t tutorial login -c http://localhost:8080 -u admin -p admin
+
+# Sync CLI version
+fly -t tutorial sync
+Issue: Pipeline deployment fails
+
+# Validate pipeline syntax
+fly -t tutorial validate-pipeline -c your-pipeline.yml
+
+# Check for YAML formatting issues
+cat -n your-pipeline.yml
+Issue: Jobs not triggering
+
+# Ensure pipeline is unpaused
+fly -t tutorial unpause-pipeline -p your-pipeline-name
+
+# Check job status
+fly -t tutorial jobs -p your-pipeline-name
+
+# Manually trigger if needed
+fly -t tutorial trigger-job -j your-pipeline-name/your-job-name
+Key Concepts Summary
+fly CLI: The command-line interface for Concourse CI/CD
+Targets: Named connections to Concourse instances
+Pipelines: Collections of jobs and resources that define CI/CD workflows
+Jobs: Individual units of work within a pipeline
+Tasks: Specific actions performed within jobs
+Resources: External inputs and outputs for pipelines (Git repos, Docker images, etc.)
+Builds: Individual executions of jobs
+Conclusion
+In this lab, you have successfully learned how to manage Concourse CI/CD pipelines using the command-line interface. You accomplished the following key objectives:
+
+Installed and configured the Concourse CLI (fly) and set up a local Concourse server using Docker Compose
+Created and deployed multiple pipeline configurations, from simple hello-world examples to more complex pipelines with Git resources
+Triggered pipeline jobs manually from the command line and learned various triggering techniques
+Monitored job execution in real-time using CLI commands and viewed detailed logs and build information
+Performed advanced pipeline management including pausing, unpausing, resource management, and cleanup operations
+These skills are essential for DevOps engineers and developers who need to manage CI/CD pipelines programmatically. The ability to use the Concourse CLI enables automation of pipeline operations, integration with other tools and scripts, and efficient management of complex deployment workflows. Understanding these concepts will help you implement robust continuous integration and deployment practices in production environments.
+
+The hands-on experience with pipeline creation, job triggering, and monitoring provides a solid foundation for working with Concourse in real-world scenarios where GUI access might be limited or where automation is required.

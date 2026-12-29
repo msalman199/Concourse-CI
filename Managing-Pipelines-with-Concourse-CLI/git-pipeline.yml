@@ -1,0 +1,60 @@
+resources:
+- name: tutorial-repo
+  type: git
+  source:
+    uri: https://github.com/concourse/examples.git
+    branch: main
+
+jobs:
+- name: fetch-and-list
+  public: true
+  plan:
+  - get: tutorial-repo
+    trigger: false
+  - task: list-contents
+    config:
+      platform: linux
+      image_resource:
+        type: registry-image
+        source: {repository: ubuntu}
+      inputs:
+      - name: tutorial-repo
+      run:
+        path: sh
+        args:
+        - -exc
+        - |
+          echo "=== Repository Contents ==="
+          ls -la tutorial-repo/
+          echo "=== README Content ==="
+          if [ -f tutorial-repo/README.md ]; then
+            head -20 tutorial-repo/README.md
+          else
+            echo "No README.md found"
+          fi
+          echo "=== File Count ==="
+          find tutorial-repo/ -type f | wc -l
+
+- name: check-yaml-files
+  public: true
+  plan:
+  - get: tutorial-repo
+    trigger: false
+    passed: [fetch-and-list]
+  - task: validate-yaml
+    config:
+      platform: linux
+      image_resource:
+        type: registry-image
+        source: {repository: ubuntu}
+      inputs:
+      - name: tutorial-repo
+      run:
+        path: sh
+        args:
+        - -exc
+        - |
+          echo "=== Searching for YAML files ==="
+          find tutorial-repo/ -name "*.yml" -o -name "*.yaml"
+          echo "=== YAML file count ==="
+          find tutorial-repo/ -name "*.yml" -o -name "*.yaml" | wc -l

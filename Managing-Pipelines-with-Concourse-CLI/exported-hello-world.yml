@@ -1,0 +1,44 @@
+jobs:
+- name: hello-world-job
+  plan:
+  - config:
+      image_resource:
+        name: ""
+        source:
+          repository: ubuntu
+        type: registry-image
+      platform: linux
+      run:
+        args:
+        - Hello World from Concourse CLI!
+        - 'Current date: $(date)'
+        - Pipeline executed successfully
+        path: echo
+    task: hello-world-task
+  public: true
+- name: system-info-job
+  plan:
+  - config:
+      image_resource:
+        name: ""
+        source:
+          repository: ubuntu
+        type: registry-image
+      platform: linux
+      run:
+        args:
+        - -exc
+        - |
+          echo "=== System Information ==="
+          uname -a
+          echo "=== Current User ==="
+          whoami
+          echo "=== Current Directory ==="
+          pwd
+          echo "=== Environment Variables ==="
+          env | sort
+          echo "=== Available Commands ==="
+          which echo ls cat grep
+        path: sh
+    task: system-info-task
+  public: true
