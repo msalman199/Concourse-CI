@@ -1,0 +1,80 @@
+resources:
+- name: source-code
+  type: git
+  source:
+    uri: file:///home/ubuntu/sample-app
+    branch: master
+
+- name: app-image
+  type: docker-image
+  source:
+    repository: ((docker-hub-username))/sample-app
+    username: ((docker-hub-username))
+    password: ((docker-hub-password))
+
+jobs:
+- name: build-with-notifications
+  plan:
+  - get: source-code
+    trigger: true
+  - task: notify-build-start
+    config:
+      platform: linux
+      image_resource:
+        type: registry-image
+        source:
+          repository: alpine
+          tag: latest
+      run:
+        path: sh
+        args:
+        - -c
+        - |
+          echo "=== BUILD STARTED ==="
+          echo "Timestamp: $(date)"
+          echo "Building Docker image for commit: $(cat source-code/.git/ref)"
+          echo "===================="
+  
+  - put: app-image
+    params:
+      build: source-code
+      tag_as_latest: true
+    on_success:
+      task: notify-success
+      config:
+        platform: linux
+        image_resource:
+          type: registry-image
+          source:
+            repository: alpine
+            tag: latest
+        run:
+          path: sh
+          args:
+          - -c
+          - |
+            echo "=== BUILD SUCCESSFUL ==="
+            echo "Timestamp: $(date)"
+            echo "Docker image pushed successfully!"
+            echo "========================"
+    
+    on_failure:
+      task: notify-failure
+      config:
+        platform: linux
+        image_resource:
+          type: registry-image
+          source:
+            repository: alpine
+            tag: latest
+        run:
+          path: sh
+          args:
+          - -c
+          - |
+            echo "=== BUILD FAILED ==="
+            echo "Timestamp: $(date)"
+            echo "Docker image build failed!"
+            echo "Check logs for details."
+            echo "===================="
+            exit 1

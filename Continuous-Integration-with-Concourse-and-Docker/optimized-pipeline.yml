@@ -1,0 +1,117 @@
+resource_types:
+- name: docker-image
+  type: registry-image
+  source:
+    repository: concourse/docker-image-resource
+
+resources:
+- name: source-code
+  type: git
+  source:
+    uri: file:///home/ubuntu/sample-app
+    branch: master
+
+- name: base-image
+  type: docker-image
+  source:
+    repository: node
+    tag: "18-alpine"
+
+- name: app-image
+  type: docker-image
+  source:
+    repository: ((docker-hub-username))/sample-app
+    username: ((docker-hub-username))
+    password: ((docker-hub-password))
+
+jobs:
+- name: build-optimized
+  plan:
+  - get: source-code
+    trigger: true
+  - get: base-image
+  - task: prepare-build-context
+    config:
+      platform: linux
+      image_resource:
+        type: registry-image
+        source:
+          repository: alpine
+          tag: latest
+      inputs:
+      - name: source-code
+      outputs:
+      - name: build-context
+      run:
+        path: sh
+        args:
+        - -c
+        - |
+          echo "Preparing optimized build context..."
+          cp -r source-code/* build-context/
+          
+          # Create multi-stage Dockerfile for optimization
+          cat > build-context/Dockerfile.optimized << 'DOCKERFILE'
+          # Build stage
+          FROM node:18-alpine AS builder
+          WORKDIR /app
+          COPY package*.json ./
+          RUN npm ci --only=production && npm cache clean --force
+          
+          # Runtime stage
+          FROM node:18-alpine AS runtime
+          RUN addgroup -g 1001 -S nodejs && adduser -S nodejs -u 1001
+          WORKDIR /app
+          COPY --from=builder /app/node_modules ./node_modules
+          COPY --chown=nodejs:nodejs . .
+          USER nodejs
+          EXPOSE 3000
+          CMD ["node", "app.js"]
+          DOCKERFILE
+          
+          echo "Build context prepared with optimized Dockerfile"
+  
+  - put: app-image
+    params:
+      build: build-context
+      dockerfile: build-context/Dockerfile.optimized
+      tag_as_latest: true
+      cache: true
+      cache_tag: cache
+
+- name: verify-optimized-image
+  plan:
+  - get: app-image
+    trigger: true
+    passed: [build-optimized]
+  - task: image-analysis
+    config:
+      platform: linux
+      image_resource:
+        type: registry-image
+        source:
+          repository: ((docker-hub-username))/sample-app
+          tag: latest
+      run:
+        path: sh
+        args:
+        - -c
+        - |
+          echo "Analyzing optimized image..."
+          
+          # Check image size
+          docker images ((docker-hub-username))/sample-app:latest
+          
+          # Verify application works
+          node app.js &
+          APP_PID=$!
+          sleep 5
+          
+          if curl -f http://localhost:3000/health; then
+            echo "Optimized image verification successful!"
+            kill $APP_PID
+          else
+            echo "Optimized image verification failed!"
+            kill $APP_PID
+            exit 1
+          fi

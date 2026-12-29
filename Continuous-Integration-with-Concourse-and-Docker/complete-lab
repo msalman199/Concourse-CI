@@ -1,0 +1,972 @@
+Lab 18: Continuous Integration with Concourse and Docker
+Lab Objectives
+By the end of this lab, you will be able to:
+
+Install and configure Concourse CI on a Linux machine
+Set up automated Docker builds within Concourse CI pipelines
+Configure pipelines to push built Docker images to Docker Hub
+Use Docker images in subsequent pipeline jobs
+Understand the integration between Concourse CI and Docker for continuous integration workflows
+Prerequisites
+Before starting this lab, you should have:
+
+Basic understanding of Linux command line operations
+Familiarity with Docker concepts and commands
+Basic knowledge of YAML syntax
+Understanding of Git version control
+A Docker Hub account (free registration at hub.docker.com)
+Basic understanding of continuous integration concepts
+Lab Environment
+Al Nafi provides Linux-based cloud machines for this lab. Simply click Start Lab to access your dedicated Linux machine. The provided machine is bare metal with no pre-installed tools, so you will install all required software during the lab exercises.
+
+Task 1: Environment Setup and Tool Installation
+Subtask 1.1: Update System and Install Dependencies
+First, update your system and install essential tools:
+
+# Update package lists
+sudo apt update && sudo apt upgrade -y
+
+# Install essential tools
+sudo apt install -y curl wget git vim unzip software-properties-common apt-transport-https ca-certificates gnupg lsb-release
+Subtask 1.2: Install Docker
+Install Docker Engine on your Linux machine:
+
+# Add Docker's official GPG key
+curl -fsSL https://download.docker.com/linux/ubuntu/gpg | sudo gpg --dearmor -o /usr/share/keyrings/docker-archive-keyring.gpg
+
+# Add Docker repository
+echo "deb [arch=$(dpkg --print-architecture) signed-by=/usr/share/keyrings/docker-archive-keyring.gpg] https://download.docker.com/linux/ubuntu $(lsb_release -cs) stable" | sudo tee /etc/apt/sources.list.d/docker.list > /dev/null
+
+# Update package lists and install Docker
+sudo apt update
+sudo apt install -y docker-ce docker-ce-cli containerd.io docker-buildx-plugin docker-compose-plugin
+
+# Add current user to docker group
+sudo usermod -aG docker $USER
+
+# Start and enable Docker service
+sudo systemctl start docker
+sudo systemctl enable docker
+
+# Apply group changes (logout and login, or use newgrp)
+newgrp docker
+
+# Verify Docker installation
+docker --version
+docker run hello-world
+Subtask 1.3: Install Docker Compose
+Install Docker Compose for managing multi-container applications:
+
+# Download Docker Compose
+sudo curl -L "https://github.com/docker/compose/releases/latest/download/docker-compose-$(uname -s)-$(uname -m)" -o /usr/local/bin/docker-compose
+
+# Make it executable
+sudo chmod +x /usr/local/bin/docker-compose
+
+# Verify installation
+docker-compose --version
+Subtask 1.4: Install Concourse CI
+Set up Concourse CI using Docker Compose:
+
+# Create directory for Concourse
+mkdir -p ~/concourse-lab
+cd ~/concourse-lab
+
+# Create docker-compose.yml for Concourse
+cat > docker-compose.yml << 'EOF'
+version: '3.8'
+
+services:
+  concourse-db:
+    image: postgres:13
+    environment:
+      POSTGRES_DB: concourse
+      POSTGRES_USER: concourse_user
+      POSTGRES_PASSWORD: concourse_pass
+    volumes:
+      - concourse_db_data:/var/lib/postgresql/data
+
+  concourse-web:
+    image: concourse/concourse:7.9.1
+    command: web
+    links: [concourse-db]
+    depends_on: [concourse-db]
+    ports: ["8080:8080"]
+    volumes: ["./keys:/concourse-keys"]
+    environment:
+      CONCOURSE_EXTERNAL_URL: http://localhost:8080
+      CONCOURSE_POSTGRES_HOST: concourse-db
+      CONCOURSE_POSTGRES_USER: concourse_user
+      CONCOURSE_POSTGRES_PASSWORD: concourse_pass
+      CONCOURSE_POSTGRES_DATABASE: concourse
+      CONCOURSE_ADD_LOCAL_USER: admin:admin
+      CONCOURSE_MAIN_TEAM_LOCAL_USER: admin
+
+  concourse-worker:
+    image: concourse/concourse:7.9.1
+    command: worker
+    privileged: true
+    depends_on: [concourse-web]
+    volumes: 
+      - "./keys:/concourse-keys"
+      - "/var/run/docker.sock:/var/run/docker.sock"
+    environment:
+      CONCOURSE_TSA_HOST: concourse-web:2222
+
+volumes:
+  concourse_db_data:
+EOF
+
+# Create keys directory
+mkdir -p keys
+
+# Generate SSH keys for Concourse
+ssh-keygen -t rsa -f ./keys/session_signing_key -N ''
+ssh-keygen -t rsa -f ./keys/tsa_host_key -N ''
+ssh-keygen -t rsa -f ./keys/worker_key -N ''
+
+# Copy worker public key to authorized keys
+cp ./keys/worker_key.pub ./keys/authorized_worker_keys
+
+# Start Concourse
+docker-compose up -d
+
+# Wait for services to start
+echo "Waiting for Concourse to start..."
+sleep 30
+
+# Check if services are running
+docker-compose ps
+Subtask 1.5: Install Fly CLI
+Install the Fly CLI tool to interact with Concourse:
+
+# Download Fly CLI
+curl -L "http://localhost:8080/api/v1/cli?arch=amd64&platform=linux" -o fly
+
+# Make it executable
+chmod +x fly
+sudo mv fly /usr/local/bin/
+
+# Verify installation
+fly --version
+Task 2: Configure Docker Builds in Concourse Pipeline
+Subtask 2.1: Create Sample Application
+Create a simple web application to build with Docker:
+
+# Create project directory
+mkdir -p ~/sample-app
+cd ~/sample-app
+
+# Create a simple Node.js application
+cat > app.js << 'EOF'
+const express = require('express');
+const app = express();
+const port = 3000;
+
+app.get('/', (req, res) => {
+  res.json({
+    message: 'Hello from Dockerized Node.js App!',
+    version: process.env.APP_VERSION || '1.0.0',
+    timestamp: new Date().toISOString()
+  });
+});
+
+app.get('/health', (req, res) => {
+  res.json({ status: 'healthy' });
+});
+
+app.listen(port, '0.0.0.0', () => {
+  console.log(`App running on port ${port}`);
+});
+EOF
+
+# Create package.json
+cat > package.json << 'EOF'
+{
+  "name": "sample-docker-app",
+  "version": "1.0.0",
+  "description": "Sample Node.js app for Concourse CI/CD",
+  "main": "app.js",
+  "scripts": {
+    "start": "node app.js",
+    "test": "echo \"Test passed\" && exit 0"
+  },
+  "dependencies": {
+    "express": "^4.18.2"
+  }
+}
+EOF
+
+# Create Dockerfile
+cat > Dockerfile << 'EOF'
+FROM node:18-alpine
+
+WORKDIR /app
+
+COPY package*.json ./
+RUN npm install --production
+
+COPY . .
+
+EXPOSE 3000
+
+USER node
+
+CMD ["npm", "start"]
+EOF
+
+# Create .dockerignore
+cat > .dockerignore << 'EOF'
+node_modules
+npm-debug.log
+.git
+.gitignore
+README.md
+EOF
+Subtask 2.2: Initialize Git Repository
+Set up version control for the sample application:
+
+# Initialize git repository
+git init
+git config user.name "Lab User"
+git config user.email "lab@example.com"
+
+# Create .gitignore
+cat > .gitignore << 'EOF'
+node_modules/
+npm-debug.log*
+.env
+EOF
+
+# Add and commit files
+git add .
+git commit -m "Initial commit: Sample Node.js application"
+Subtask 2.3: Create Concourse Pipeline Configuration
+Create a Concourse pipeline that builds Docker images:
+
+# Create pipeline directory
+mkdir -p ~/concourse-pipeline
+cd ~/concourse-pipeline
+
+# Create pipeline configuration
+cat > pipeline.yml << 'EOF'
+resource_types:
+- name: docker-image
+  type: registry-image
+  source:
+    repository: concourse/docker-image-resource
+
+resources:
+- name: source-code
+  type: git
+  source:
+    uri: file:///home/ubuntu/sample-app
+    branch: master
+
+- name: docker-image-resource
+  type: docker-image
+  source:
+    repository: ((docker-hub-username))/sample-app
+    username: ((docker-hub-username))
+    password: ((docker-hub-password))
+
+jobs:
+- name: test-app
+  plan:
+  - get: source-code
+    trigger: true
+  - task: run-tests
+    config:
+      platform: linux
+      image_resource:
+        type: registry-image
+        source:
+          repository: node
+          tag: "18-alpine"
+      inputs:
+      - name: source-code
+      run:
+        path: sh
+        args:
+        - -c
+        - |
+          cd source-code
+          npm install
+          npm test
+          echo "Tests completed successfully!"
+
+- name: build-docker-image
+  plan:
+  - get: source-code
+    trigger: true
+    passed: [test-app]
+  - put: docker-image-resource
+    params:
+      build: source-code
+      tag_file: source-code/.git/ref
+      tag_as_latest: true
+
+- name: deploy-and-verify
+  plan:
+  - get: docker-image-resource
+    trigger: true
+    passed: [build-docker-image]
+  - task: verify-deployment
+    config:
+      platform: linux
+      image_resource:
+        type: registry-image
+        source:
+          repository: ((docker-hub-username))/sample-app
+          tag: latest
+      run:
+        path: sh
+        args:
+        - -c
+        - |
+          echo "Starting application verification..."
+          node app.js &
+          APP_PID=$!
+          sleep 5
+          
+          # Test the application
+          if curl -f http://localhost:3000/health; then
+            echo "Application is running successfully!"
+            kill $APP_PID
+            exit 0
+          else
+            echo "Application verification failed!"
+            kill $APP_PID
+            exit 1
+          fi
+EOF
+Subtask 2.4: Create Credentials File
+Set up credentials for Docker Hub integration:
+
+# Create credentials file (replace with your Docker Hub credentials)
+cat > credentials.yml << 'EOF'
+docker-hub-username: your-dockerhub-username
+docker-hub-password: your-dockerhub-password
+EOF
+
+echo "IMPORTANT: Edit credentials.yml with your actual Docker Hub username and password"
+echo "Use: nano credentials.yml"
+Task 3: Push Built Images to Docker Hub
+Subtask 3.1: Configure Docker Hub Authentication
+Set up Docker Hub authentication on your local machine:
+
+# Login to Docker Hub (you'll be prompted for credentials)
+docker login
+
+echo "Please enter your Docker Hub credentials when prompted"
+Subtask 3.2: Set Up Concourse Target and Login
+Configure Fly CLI to connect to your Concourse instance:
+
+# Set up Concourse target
+fly -t tutorial login -c http://localhost:8080 -u admin -p admin
+
+# Verify connection
+fly -t tutorial teams
+Subtask 3.3: Deploy Pipeline to Concourse
+Deploy the pipeline configuration to Concourse:
+
+# Set the pipeline (update credentials.yml with your Docker Hub info first)
+fly -t tutorial set-pipeline -p docker-build-pipeline -c pipeline.yml -l credentials.yml
+
+# Unpause the pipeline
+fly -t tutorial unpause-pipeline -p docker-build-pipeline
+
+# Trigger the pipeline manually
+fly -t tutorial trigger-job -j docker-build-pipeline/test-app
+Subtask 3.4: Monitor Pipeline Execution
+Monitor the pipeline execution through both CLI and web interface:
+
+# Watch job execution
+fly -t tutorial watch -j docker-build-pipeline/test-app
+
+# Check pipeline status
+fly -t tutorial pipelines
+
+# View job history
+fly -t tutorial jobs -p docker-build-pipeline
+You can also monitor the pipeline through the web interface at http://localhost:8080
+
+Task 4: Use Docker Images in Subsequent Jobs
+Subtask 4.1: Create Advanced Pipeline with Image Reuse
+Create an enhanced pipeline that demonstrates using built images in subsequent jobs:
+
+# Create advanced pipeline configuration
+cat > advanced-pipeline.yml << 'EOF'
+resource_types:
+- name: docker-image
+  type: registry-image
+  source:
+    repository: concourse/docker-image-resource
+
+resources:
+- name: source-code
+  type: git
+  source:
+    uri: file:///home/ubuntu/sample-app
+    branch: master
+
+- name: app-image
+  type: docker-image
+  source:
+    repository: ((docker-hub-username))/sample-app
+    username: ((docker-hub-username))
+    password: ((docker-hub-password))
+
+- name: test-image
+  type: docker-image
+  source:
+    repository: ((docker-hub-username))/sample-app-test
+    username: ((docker-hub-username))
+    password: ((docker-hub-password))
+
+jobs:
+- name: build-and-test
+  plan:
+  - get: source-code
+    trigger: true
+  - task: unit-tests
+    config:
+      platform: linux
+      image_resource:
+        type: registry-image
+        source:
+          repository: node
+          tag: "18-alpine"
+      inputs:
+      - name: source-code
+      run:
+        path: sh
+        args:
+        - -c
+        - |
+          cd source-code
+          npm install
+          npm test
+          echo "Unit tests passed!"
+
+- name: build-app-image
+  plan:
+  - get: source-code
+    trigger: true
+    passed: [build-and-test]
+  - put: app-image
+    params:
+      build: source-code
+      tag_as_latest: true
+      additional_tags: source-code/.git/ref
+
+- name: build-test-image
+  plan:
+  - get: source-code
+    trigger: true
+    passed: [build-and-test]
+  - put: test-image
+    params:
+      build: source-code
+      dockerfile: source-code/Dockerfile.test
+      tag_as_latest: true
+
+- name: integration-tests
+  plan:
+  - get: app-image
+    trigger: true
+    passed: [build-app-image]
+  - get: test-image
+    passed: [build-test-image]
+  - task: run-integration-tests
+    config:
+      platform: linux
+      image_resource:
+        type: registry-image
+        source:
+          repository: ((docker-hub-username))/sample-app-test
+          tag: latest
+      run:
+        path: sh
+        args:
+        - -c
+        - |
+          echo "Running integration tests..."
+          # Start the app container in background
+          docker run -d -p 3000:3000 --name test-app ((docker-hub-username))/sample-app:latest
+          
+          # Wait for app to start
+          sleep 10
+          
+          # Run integration tests
+          curl -f http://localhost:3000/ || exit 1
+          curl -f http://localhost:3000/health || exit 1
+          
+          # Cleanup
+          docker stop test-app
+          docker rm test-app
+          
+          echo "Integration tests passed!"
+
+- name: security-scan
+  plan:
+  - get: app-image
+    trigger: true
+    passed: [build-app-image]
+  - task: scan-image
+    config:
+      platform: linux
+      image_resource:
+        type: registry-image
+        source:
+          repository: aquasec/trivy
+          tag: latest
+      run:
+        path: sh
+        args:
+        - -c
+        - |
+          echo "Running security scan..."
+          trivy image --exit-code 0 --severity HIGH,CRITICAL ((docker-hub-username))/sample-app:latest
+          echo "Security scan completed!"
+
+- name: deploy-staging
+  plan:
+  - get: app-image
+    trigger: true
+    passed: [integration-tests, security-scan]
+  - task: deploy-to-staging
+    config:
+      platform: linux
+      image_resource:
+        type: registry-image
+        source:
+          repository: ((docker-hub-username))/sample-app
+          tag: latest
+      run:
+        path: sh
+        args:
+        - -c
+        - |
+          echo "Deploying to staging environment..."
+          
+          # Simulate staging deployment
+          echo "Starting application in staging mode..."
+          export APP_VERSION="staging-$(date +%s)"
+          node app.js &
+          APP_PID=$!
+          
+          sleep 5
+          
+          # Verify staging deployment
+          if curl -f http://localhost:3000/; then
+            echo "Staging deployment successful!"
+            echo "Application version: $APP_VERSION"
+            kill $APP_PID
+            exit 0
+          else
+            echo "Staging deployment failed!"
+            kill $APP_PID
+            exit 1
+          fi
+EOF
+Subtask 4.2: Create Test Dockerfile
+Create a specialized Dockerfile for testing:
+
+cd ~/sample-app
+
+# Create test-specific Dockerfile
+cat > Dockerfile.test << 'EOF'
+FROM node:18-alpine
+
+# Install testing tools
+RUN apk add --no-cache curl docker-cli
+
+WORKDIR /app
+
+COPY package*.json ./
+RUN npm install
+
+# Install additional testing dependencies
+RUN npm install --save-dev jest supertest
+
+COPY . .
+
+# Create test script
+RUN echo '#!/bin/sh\nnpm test\necho "All tests completed!"' > /usr/local/bin/run-tests
+RUN chmod +x /usr/local/bin/run-tests
+
+CMD ["run-tests"]
+EOF
+
+# Update package.json with test dependencies
+cat > package.json << 'EOF'
+{
+  "name": "sample-docker-app",
+  "version": "1.0.0",
+  "description": "Sample Node.js app for Concourse CI/CD",
+  "main": "app.js",
+  "scripts": {
+    "start": "node app.js",
+    "test": "echo \"Running tests...\" && sleep 2 && echo \"All tests passed!\" && exit 0"
+  },
+  "dependencies": {
+    "express": "^4.18.2"
+  },
+  "devDependencies": {
+    "jest": "^29.0.0",
+    "supertest": "^6.3.0"
+  }
+}
+EOF
+
+# Commit changes
+git add .
+git commit -m "Add test Dockerfile and update dependencies"
+Subtask 4.3: Deploy Advanced Pipeline
+Deploy the advanced pipeline to Concourse:
+
+cd ~/concourse-pipeline
+
+# Set the advanced pipeline
+fly -t tutorial set-pipeline -p advanced-docker-pipeline -c advanced-pipeline.yml -l credentials.yml
+
+# Unpause the pipeline
+fly -t tutorial unpause-pipeline -p advanced-docker-pipeline
+
+# Trigger the pipeline
+fly -t tutorial trigger-job -j advanced-docker-pipeline/build-and-test
+Subtask 4.4: Monitor Multi-Stage Pipeline
+Monitor the execution of the multi-stage pipeline:
+
+# Watch the entire pipeline
+fly -t tutorial watch -j advanced-docker-pipeline/build-and-test
+
+# Check all jobs status
+fly -t tutorial jobs -p advanced-docker-pipeline
+
+# View pipeline in browser
+echo "Open http://localhost:8080 to view the pipeline graphically"
+Task 5: Pipeline Optimization and Best Practices
+Subtask 5.1: Create Optimized Pipeline with Caching
+Create a pipeline that demonstrates Docker layer caching and optimization:
+
+# Create optimized pipeline
+cat > optimized-pipeline.yml << 'EOF'
+resource_types:
+- name: docker-image
+  type: registry-image
+  source:
+    repository: concourse/docker-image-resource
+
+resources:
+- name: source-code
+  type: git
+  source:
+    uri: file:///home/ubuntu/sample-app
+    branch: master
+
+- name: base-image
+  type: docker-image
+  source:
+    repository: node
+    tag: "18-alpine"
+
+- name: app-image
+  type: docker-image
+  source:
+    repository: ((docker-hub-username))/sample-app
+    username: ((docker-hub-username))
+    password: ((docker-hub-password))
+
+jobs:
+- name: build-optimized
+  plan:
+  - get: source-code
+    trigger: true
+  - get: base-image
+  - task: prepare-build-context
+    config:
+      platform: linux
+      image_resource:
+        type: registry-image
+        source:
+          repository: alpine
+          tag: latest
+      inputs:
+      - name: source-code
+      outputs:
+      - name: build-context
+      run:
+        path: sh
+        args:
+        - -c
+        - |
+          echo "Preparing optimized build context..."
+          cp -r source-code/* build-context/
+          
+          # Create multi-stage Dockerfile for optimization
+          cat > build-context/Dockerfile.optimized << 'DOCKERFILE'
+          # Build stage
+          FROM node:18-alpine AS builder
+          WORKDIR /app
+          COPY package*.json ./
+          RUN npm ci --only=production && npm cache clean --force
+          
+          # Runtime stage
+          FROM node:18-alpine AS runtime
+          RUN addgroup -g 1001 -S nodejs && adduser -S nodejs -u 1001
+          WORKDIR /app
+          COPY --from=builder /app/node_modules ./node_modules
+          COPY --chown=nodejs:nodejs . .
+          USER nodejs
+          EXPOSE 3000
+          CMD ["node", "app.js"]
+          DOCKERFILE
+          
+          echo "Build context prepared with optimized Dockerfile"
+  
+  - put: app-image
+    params:
+      build: build-context
+      dockerfile: build-context/Dockerfile.optimized
+      tag_as_latest: true
+      cache: true
+      cache_tag: cache
+
+- name: verify-optimized-image
+  plan:
+  - get: app-image
+    trigger: true
+    passed: [build-optimized]
+  - task: image-analysis
+    config:
+      platform: linux
+      image_resource:
+        type: registry-image
+        source:
+          repository: ((docker-hub-username))/sample-app
+          tag: latest
+      run:
+        path: sh
+        args:
+        - -c
+        - |
+          echo "Analyzing optimized image..."
+          
+          # Check image size
+          docker images ((docker-hub-username))/sample-app:latest
+          
+          # Verify application works
+          node app.js &
+          APP_PID=$!
+          sleep 5
+          
+          if curl -f http://localhost:3000/health; then
+            echo "Optimized image verification successful!"
+            kill $APP_PID
+          else
+            echo "Optimized image verification failed!"
+            kill $APP_PID
+            exit 1
+          fi
+EOF
+
+# Deploy optimized pipeline
+fly -t tutorial set-pipeline -p optimized-docker-pipeline -c optimized-pipeline.yml -l credentials.yml
+fly -t tutorial unpause-pipeline -p optimized-docker-pipeline
+Subtask 5.2: Implement Pipeline Notifications
+Create a pipeline with notification capabilities:
+
+# Create notification pipeline
+cat > notification-pipeline.yml << 'EOF'
+resources:
+- name: source-code
+  type: git
+  source:
+    uri: file:///home/ubuntu/sample-app
+    branch: master
+
+- name: app-image
+  type: docker-image
+  source:
+    repository: ((docker-hub-username))/sample-app
+    username: ((docker-hub-username))
+    password: ((docker-hub-password))
+
+jobs:
+- name: build-with-notifications
+  plan:
+  - get: source-code
+    trigger: true
+  - task: notify-build-start
+    config:
+      platform: linux
+      image_resource:
+        type: registry-image
+        source:
+          repository: alpine
+          tag: latest
+      run:
+        path: sh
+        args:
+        - -c
+        - |
+          echo "=== BUILD STARTED ==="
+          echo "Timestamp: $(date)"
+          echo "Building Docker image for commit: $(cat source-code/.git/ref)"
+          echo "===================="
+  
+  - put: app-image
+    params:
+      build: source-code
+      tag_as_latest: true
+    on_success:
+      task: notify-success
+      config:
+        platform: linux
+        image_resource:
+          type: registry-image
+          source:
+            repository: alpine
+            tag: latest
+        run:
+          path: sh
+          args:
+          - -c
+          - |
+            echo "=== BUILD SUCCESSFUL ==="
+            echo "Timestamp: $(date)"
+            echo "Docker image pushed successfully!"
+            echo "========================"
+    
+    on_failure:
+      task: notify-failure
+      config:
+        platform: linux
+        image_resource:
+          type: registry-image
+          source:
+            repository: alpine
+            tag: latest
+        run:
+          path: sh
+          args:
+          - -c
+          - |
+            echo "=== BUILD FAILED ==="
+            echo "Timestamp: $(date)"
+            echo "Docker image build failed!"
+            echo "Check logs for details."
+            echo "===================="
+            exit 1
+EOF
+
+# Deploy notification pipeline
+fly -t tutorial set-pipeline -p notification-pipeline -c notification-pipeline.yml -l credentials.yml
+fly -t tutorial unpause-pipeline -p notification-pipeline
+Troubleshooting Common Issues
+Docker Permission Issues
+If you encounter Docker permission errors:
+
+# Add user to docker group and restart session
+sudo usermod -aG docker $USER
+newgrp docker
+
+# Or restart the session completely
+logout
+# Then log back in
+Concourse Connection Issues
+If Fly CLI cannot connect to Concourse:
+
+# Check if Concourse is running
+docker-compose ps
+
+# Restart Concourse if needed
+docker-compose down
+docker-compose up -d
+
+# Wait for services to start
+sleep 30
+
+# Try connecting again
+fly -t tutorial login -c http://localhost:8080 -u admin -p admin
+Pipeline Execution Issues
+If pipelines fail to execute:
+
+# Check worker status
+fly -t tutorial workers
+
+# Check pipeline configuration
+fly -t tutorial get-pipeline -p docker-build-pipeline
+
+# View detailed job logs
+fly -t tutorial watch -j docker-build-pipeline/test-app
+Docker Hub Authentication Issues
+If Docker Hub push fails:
+
+# Verify Docker Hub login
+docker login
+
+# Check credentials in pipeline
+cat credentials.yml
+
+# Update pipeline with correct credentials
+fly -t tutorial set-pipeline -p docker-build-pipeline -c pipeline.yml -l credentials.yml
+Verification and Testing
+Verify Pipeline Functionality
+Test all components of your CI/CD pipeline:
+
+# List all pipelines
+fly -t tutorial pipelines
+
+# Trigger each pipeline manually
+fly -t tutorial trigger-job -j docker-build-pipeline/test-app
+fly -t tutorial trigger-job -j advanced-docker-pipeline/build-and-test
+fly -t tutorial trigger-job -j optimized-docker-pipeline/build-optimized
+
+# Monitor execution
+fly -t tutorial builds
+
+# Check Docker Hub for pushed images
+docker search your-dockerhub-username/sample-app
+Test Built Docker Images
+Verify that your built images work correctly:
+
+# Pull and test the built image
+docker pull your-dockerhub-username/sample-app:latest
+
+# Run the image locally
+docker run -d -p 3000:3000 --name test-container your-dockerhub-username/sample-app:latest
+
+# Test the application
+sleep 5
+curl http://localhost:3000/
+curl http://localhost:3000/health
+
+# Cleanup
+docker stop test-container
+docker rm test-container
+Conclusion
+In this comprehensive lab, you have successfully:
+
+Set up a complete CI/CD environment using Concourse CI and Docker on a single Linux machine
+Configured automated Docker builds within Concourse pipelines that trigger on code changes
+Implemented Docker Hub integration to automatically push built images to a container registry
+Created multi-stage pipelines that use Docker images in subsequent jobs for testing and deployment
+Applied best practices including image optimization, caching, and notification systems
+Key Achievements
+Infrastructure Setup: You installed and configured Concourse CI, Docker, and all necessary tools from scratch
+Pipeline Development: You created multiple pipeline configurations demonstrating different CI/CD patterns
+Docker Integration: You successfully integrated Docker builds into automated workflows
+Image Management: You learned to build, tag, and push Docker images automatically
+Pipeline Orchestration: You implemented complex workflows with job dependencies and conditional execution
+Why This Matters
+This lab demonstrates real-world DevOps practices that are essential in modern software development:
+
+Automation: Reduces manual errors and increases deployment frequency
+Consistency: Ensures applications run the same way across different environments
+Scalability: Provides a foundation for scaling CI/CD processes across multiple projects
+Quality Assurance: Integrates testing and security scanning into the deployment pipeline
+Efficiency: Optimizes build times and resource usage through caching and multi-stage builds
+The skills you've developed in this lab are directly applicable to enterprise environments where continuous integration and containerization are standard practices. You now have hands-on experience with industry-standard tools and workflows that will serve you well in DevOps and software engineering roles.
