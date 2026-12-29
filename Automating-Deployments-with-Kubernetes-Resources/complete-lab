@@ -1,0 +1,875 @@
+Video
+Lab Material
+Lab 11: Automating Deployments with Kubernetes Resources
+Lab Objectives
+By the end of this lab, you will be able to:
+
+Set up and configure a Kubernetes cluster on a single Linux machine using Minikube
+Install and configure Concourse CI/CD pipeline system
+Create Concourse pipelines that integrate with Kubernetes resources
+Deploy applications to Kubernetes clusters using automated Concourse pipeline tasks
+Monitor and verify Kubernetes deployments through pipeline automation
+Understand the integration between CI/CD systems and container orchestration platforms
+Prerequisites
+Before starting this lab, you should have:
+
+Basic understanding of Linux command line operations
+Familiarity with containerization concepts (Docker)
+Basic knowledge of YAML file structure
+Understanding of CI/CD pipeline concepts
+Basic networking knowledge
+Lab Environment
+Al Nafi provides Linux-based cloud machines for this lab. Simply click Start Lab to access your dedicated Linux machine. The provided Linux machine is bare metal with no pre-installed tools, so you will need to install all required tools during the lab following the step-by-step instructions provided.
+
+Task 1: Environment Setup and Tool Installation
+Subtask 1.1: Update System and Install Dependencies
+First, update your system and install essential dependencies:
+
+# Update package lists
+sudo apt update && sudo apt upgrade -y
+
+# Install essential tools
+sudo apt install -y curl wget apt-transport-https ca-certificates gnupg lsb-release software-properties-common
+
+# Install Docker
+curl -fsSL https://download.docker.com/linux/ubuntu/gpg | sudo gpg --dearmor -o /usr/share/keyrings/docker-archive-keyring.gpg
+
+echo "deb [arch=$(dpkg --print-architecture) signed-by=/usr/share/keyrings/docker-archive-keyring.gpg] https://download.docker.com/linux/ubuntu $(lsb_release -cs) stable" | sudo tee /etc/apt/sources.list.d/docker.list > /dev/null
+
+sudo apt update
+sudo apt install -y docker-ce docker-ce-cli containerd.io
+
+# Add current user to docker group
+sudo usermod -aG docker $USER
+newgrp docker
+
+# Verify Docker installation
+docker --version
+Subtask 1.2: Install kubectl
+Install the Kubernetes command-line tool:
+
+# Download kubectl
+curl -LO "https://dl.k8s.io/release/$(curl -L -s https://dl.k8s.io/release/stable.txt)/bin/linux/amd64/kubectl"
+
+# Make kubectl executable
+chmod +x kubectl
+
+# Move kubectl to PATH
+sudo mv kubectl /usr/local/bin/
+
+# Verify installation
+kubectl version --client
+Subtask 1.3: Install Minikube
+Install Minikube to run Kubernetes locally:
+
+# Download Minikube
+curl -LO https://storage.googleapis.com/minikube/releases/latest/minikube-linux-amd64
+
+# Install Minikube
+sudo install minikube-linux-amd64 /usr/local/bin/minikube
+
+# Verify installation
+minikube version
+Subtask 1.4: Start Minikube Cluster
+Start your local Kubernetes cluster:
+
+# Start Minikube with Docker driver
+minikube start --driver=docker --memory=4096 --cpus=2
+
+# Verify cluster status
+minikube status
+
+# Check kubectl connection
+kubectl cluster-info
+
+# View nodes
+kubectl get nodes
+Task 2: Install and Configure Concourse CI
+Subtask 2.1: Install Docker Compose
+Install Docker Compose for running Concourse:
+
+# Download Docker Compose
+sudo curl -L "https://github.com/docker/compose/releases/latest/download/docker-compose-$(uname -s)-$(uname -m)" -o /usr/local/bin/docker-compose
+
+# Make it executable
+sudo chmod +x /usr/local/bin/docker-compose
+
+# Verify installation
+docker-compose --version
+Subtask 2.2: Set Up Concourse
+Create a directory structure and configuration for Concourse:
+
+# Create Concourse directory
+mkdir -p ~/concourse-lab
+cd ~/concourse-lab
+
+# Create keys directory
+mkdir -p keys/web keys/worker
+
+# Generate SSH keys for Concourse
+ssh-keygen -t rsa -f ./keys/web/tsa_host_key -N ''
+ssh-keygen -t rsa -f ./keys/web/session_signing_key -N ''
+ssh-keygen -t rsa -f ./keys/worker/worker_key -N ''
+
+# Copy worker public key to authorized_worker_keys
+cp ./keys/worker/worker_key.pub ./keys/web/authorized_worker_keys
+
+# Copy web public key for worker
+cp ./keys/web/tsa_host_key.pub ./keys/worker/
+Subtask 2.3: Create Docker Compose Configuration
+Create a Docker Compose file for Concourse:
+
+cat > docker-compose.yml << 'EOF'
+version: '3'
+
+services:
+  concourse-db:
+    image: postgres:13
+    environment:
+      POSTGRES_DB: concourse
+      POSTGRES_USER: concourse_user
+      POSTGRES_PASSWORD: concourse_pass
+    logging:
+      driver: "json-file"
+      options:
+        max-file: "5"
+        max-size: "10m"
+
+  concourse-web:
+    image: concourse/concourse:7.9.1
+    command: web
+    links: [concourse-db]
+    depends_on: [concourse-db]
+    ports: ["8080:8080"]
+    volumes: ["./keys/web:/concourse-keys"]
+    environment:
+      CONCOURSE_EXTERNAL_URL: http://localhost:8080
+      CONCOURSE_POSTGRES_HOST: concourse-db
+      CONCOURSE_POSTGRES_USER: concourse_user
+      CONCOURSE_POSTGRES_PASSWORD: concourse_pass
+      CONCOURSE_POSTGRES_DATABASE: concourse
+      CONCOURSE_ADD_LOCAL_USER: admin:admin
+      CONCOURSE_MAIN_TEAM_LOCAL_USER: admin
+    logging:
+      driver: "json-file"
+      options:
+        max-file: "5"
+        max-size: "10m"
+
+  concourse-worker:
+    image: concourse/concourse:7.9.1
+    command: worker
+    privileged: true
+    depends_on: [concourse-web]
+    volumes: ["./keys/worker:/concourse-keys"]
+    links: [concourse-web]
+    stop_signal: SIGUSR2
+    environment:
+      CONCOURSE_TSA_HOST: concourse-web:2222
+    logging:
+      driver: "json-file"
+      options:
+        max-file: "5"
+        max-size: "10m"
+EOF
+Subtask 2.4: Start Concourse
+Launch Concourse using Docker Compose:
+
+# Start Concourse services
+docker-compose up -d
+
+# Wait for services to start
+sleep 30
+
+# Check service status
+docker-compose ps
+
+# View logs if needed
+docker-compose logs concourse-web
+Subtask 2.5: Install Fly CLI
+Install the Fly CLI tool to interact with Concourse:
+
+# Download Fly CLI
+curl -L http://localhost:8080/api/v1/cli?arch=amd64&platform=linux -o fly
+
+# Make it executable
+chmod +x fly
+
+# Move to PATH
+sudo mv fly /usr/local/bin/
+
+# Login to Concourse
+fly -t tutorial login -c http://localhost:8080 -u admin -p admin
+
+# Verify connection
+fly -t tutorial workers
+Task 3: Set Up Kubernetes Resource in Concourse Pipeline
+Subtask 3.1: Create Application Files
+Create a simple web application for deployment:
+
+# Create application directory
+mkdir -p ~/k8s-app
+cd ~/k8s-app
+
+# Create a simple HTML file
+cat > index.html << 'EOF'
+<!DOCTYPE html>
+<html>
+<head>
+    <title>Concourse K8s Lab</title>
+</head>
+<body>
+    <h1>Hello from Kubernetes!</h1>
+    <p>This application was deployed using Concourse CI/CD pipeline.</p>
+    <p>Lab 11: Automating Deployments with Kubernetes Resources</p>
+</body>
+</html>
+EOF
+
+# Create Dockerfile
+cat > Dockerfile << 'EOF'
+FROM nginx:alpine
+COPY index.html /usr/share/nginx/html/
+EXPOSE 80
+CMD ["nginx", "-g", "daemon off;"]
+EOF
+Subtask 3.2: Create Kubernetes Deployment Manifests
+Create Kubernetes deployment and service manifests:
+
+# Create Kubernetes manifests directory
+mkdir -p k8s-manifests
+
+# Create deployment manifest
+cat > k8s-manifests/deployment.yaml << 'EOF'
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: web-app
+  labels:
+    app: web-app
+spec:
+  replicas: 2
+  selector:
+    matchLabels:
+      app: web-app
+  template:
+    metadata:
+      labels:
+        app: web-app
+    spec:
+      containers:
+      - name: web-app
+        image: web-app:latest
+        ports:
+        - containerPort: 80
+        imagePullPolicy: Never
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: web-app-service
+spec:
+  selector:
+    app: web-app
+  ports:
+    - protocol: TCP
+      port: 80
+      targetPort: 80
+      nodePort: 30080
+  type: NodePort
+EOF
+Subtask 3.3: Build and Load Docker Image
+Build the application image and load it into Minikube:
+
+# Build Docker image
+docker build -t web-app:latest .
+
+# Load image into Minikube
+minikube image load web-app:latest
+
+# Verify image is loaded
+minikube image ls | grep web-app
+Subtask 3.4: Create Concourse Pipeline Configuration
+Create the Concourse pipeline configuration:
+
+# Create pipeline directory
+mkdir -p ~/concourse-pipeline
+cd ~/concourse-pipeline
+
+# Create pipeline YAML
+cat > pipeline.yml << 'EOF'
+resources:
+- name: app-source
+  type: git
+  source:
+    uri: file:///tmp/app-source
+    branch: main
+
+- name: k8s-cluster
+  type: kubernetes
+  source:
+    kubeconfig: |
+      ((kubeconfig))
+    namespace: default
+
+jobs:
+- name: deploy-to-k8s
+  plan:
+  - get: app-source
+    trigger: true
+  - task: build-and-deploy
+    config:
+      platform: linux
+      image_resource:
+        type: docker-image
+        source:
+          repository: alpine/k8s
+          tag: latest
+      inputs:
+      - name: app-source
+      run:
+        path: sh
+        args:
+        - -c
+        - |
+          echo "Starting deployment process..."
+          
+          # Install kubectl if not present
+          if ! command -v kubectl &> /dev/null; then
+            echo "Installing kubectl..."
+            curl -LO "https://dl.k8s.io/release/v1.28.0/bin/linux/amd64/kubectl"
+            chmod +x kubectl
+            mv kubectl /usr/local/bin/
+          fi
+          
+          # Create kubeconfig
+          mkdir -p ~/.kube
+          echo "$KUBECONFIG_CONTENT" > ~/.kube/config
+          
+          # Apply Kubernetes manifests
+          echo "Applying Kubernetes manifests..."
+          kubectl apply -f app-source/k8s-manifests/
+          
+          # Wait for deployment
+          echo "Waiting for deployment to be ready..."
+          kubectl rollout status deployment/web-app --timeout=300s
+          
+          # Show deployment status
+          echo "Deployment status:"
+          kubectl get deployments
+          kubectl get pods
+          kubectl get services
+      params:
+        KUBECONFIG_CONTENT: ((kubeconfig))
+EOF
+Subtask 3.5: Create Git Repository for Source Code
+Set up a local Git repository for the application source:
+
+# Initialize Git repository
+cd ~/k8s-app
+git init
+git config user.name "Lab User"
+git config user.email "lab@example.com"
+
+# Add files to Git
+git add .
+git commit -m "Initial commit: Add web application and K8s manifests"
+
+# Create bare repository for Concourse
+cd ~/
+git clone --bare k8s-app app-source.git
+Task 4: Deploy Applications to Kubernetes Using Pipeline Tasks
+Subtask 4.1: Prepare Kubeconfig for Concourse
+Extract and prepare the kubeconfig for use in Concourse:
+
+# Get kubeconfig content
+kubectl config view --raw > ~/kubeconfig.yaml
+
+# Create credentials file for Concourse
+cd ~/concourse-pipeline
+
+cat > credentials.yml << EOF
+kubeconfig: |
+$(sed 's/^/  /' ~/kubeconfig.yaml)
+EOF
+Subtask 4.2: Set Pipeline in Concourse
+Deploy the pipeline to Concourse:
+
+# Set the pipeline
+fly -t tutorial set-pipeline -p k8s-deployment -c pipeline.yml -l credentials.yml
+
+# Unpause the pipeline
+fly -t tutorial unpause-pipeline -p k8s-deployment
+
+# Trigger the job manually
+fly -t tutorial trigger-job -j k8s-deployment/deploy-to-k8s --watch
+Subtask 4.3: Create Alternative Pipeline with Resource
+Create an improved pipeline using the Kubernetes resource type:
+
+# Create improved pipeline
+cat > pipeline-v2.yml << 'EOF'
+resource_types:
+- name: kubernetes
+  type: docker-image
+  source:
+    repository: zlabjp/kubernetes-resource
+    tag: "1.16"
+
+resources:
+- name: app-repo
+  type: git
+  source:
+    uri: file:///tmp/build/put/app-repo
+    branch: main
+
+- name: k8s-deployment
+  type: kubernetes
+  source:
+    kubeconfig: ((kubeconfig))
+    namespace: default
+
+jobs:
+- name: build-and-deploy
+  plan:
+  - get: app-repo
+    trigger: true
+  - task: prepare-manifests
+    config:
+      platform: linux
+      image_resource:
+        type: docker-image
+        source:
+          repository: alpine
+          tag: latest
+      inputs:
+      - name: app-repo
+      outputs:
+      - name: k8s-manifests
+      run:
+        path: sh
+        args:
+        - -c
+        - |
+          echo "Preparing Kubernetes manifests..."
+          cp -r app-repo/k8s-manifests/* k8s-manifests/
+          
+          echo "Manifest contents:"
+          cat k8s-manifests/deployment.yaml
+  - put: k8s-deployment
+    params:
+      kubectl: apply -f k8s-manifests/
+      wait_until_ready_selector: app=web-app
+      wait_until_ready: 300
+EOF
+
+# Update pipeline
+fly -t tutorial set-pipeline -p k8s-deployment-v2 -c pipeline-v2.yml -l credentials.yml
+
+# Unpause new pipeline
+fly -t tutorial unpause-pipeline -p k8s-deployment-v2
+Subtask 4.4: Manual Deployment Verification
+Manually deploy the application to verify the setup:
+
+# Apply the manifests directly
+cd ~/k8s-app
+kubectl apply -f k8s-manifests/
+
+# Check deployment status
+kubectl get deployments
+kubectl get pods
+kubectl get services
+
+# Wait for pods to be ready
+kubectl wait --for=condition=ready pod -l app=web-app --timeout=300s
+Task 5: Monitor Deployment on Kubernetes
+Subtask 5.1: Create Monitoring Scripts
+Create scripts to monitor the deployment:
+
+# Create monitoring directory
+mkdir -p ~/monitoring
+cd ~/monitoring
+
+# Create deployment monitoring script
+cat > monitor-deployment.sh << 'EOF'
+#!/bin/bash
+
+echo "=== Kubernetes Deployment Monitoring ==="
+echo "Date: $(date)"
+echo
+
+echo "=== Cluster Information ==="
+kubectl cluster-info
+echo
+
+echo "=== Node Status ==="
+kubectl get nodes -o wide
+echo
+
+echo "=== Deployment Status ==="
+kubectl get deployments -o wide
+echo
+
+echo "=== Pod Status ==="
+kubectl get pods -o wide
+echo
+
+echo "=== Service Status ==="
+kubectl get services -o wide
+echo
+
+echo "=== Pod Logs (last 10 lines) ==="
+kubectl logs -l app=web-app --tail=10
+echo
+
+echo "=== Deployment Events ==="
+kubectl get events --sort-by=.metadata.creationTimestamp | tail -10
+EOF
+
+chmod +x monitor-deployment.sh
+Subtask 5.2: Create Health Check Script
+Create a health check script for the application:
+
+cat > health-check.sh << 'EOF'
+#!/bin/bash
+
+echo "=== Application Health Check ==="
+echo "Date: $(date)"
+echo
+
+# Get Minikube IP
+MINIKUBE_IP=$(minikube ip)
+SERVICE_PORT=30080
+
+echo "Minikube IP: $MINIKUBE_IP"
+echo "Service Port: $SERVICE_PORT"
+echo
+
+# Test application accessibility
+echo "Testing application accessibility..."
+if curl -s -o /dev/null -w "%{http_code}" http://$MINIKUBE_IP:$SERVICE_PORT | grep -q "200"; then
+    echo "✓ Application is accessible and responding"
+    echo
+    echo "Application Response:"
+    curl -s http://$MINIKUBE_IP:$SERVICE_PORT | head -10
+else
+    echo "✗ Application is not accessible"
+    echo "Troubleshooting information:"
+    kubectl describe service web-app-service
+    kubectl describe pods -l app=web-app
+fi
+echo
+
+echo "=== Resource Usage ==="
+kubectl top nodes 2>/dev/null || echo "Metrics server not available"
+kubectl top pods 2>/dev/null || echo "Pod metrics not available"
+EOF
+
+chmod +x health-check.sh
+Subtask 5.3: Run Monitoring and Health Checks
+Execute the monitoring scripts:
+
+# Run deployment monitoring
+./monitor-deployment.sh
+
+# Run health check
+./health-check.sh
+
+# Check application in browser (get URL)
+echo "Application URL: http://$(minikube ip):30080"
+Subtask 5.4: Create Pipeline Monitoring Job
+Add a monitoring job to the Concourse pipeline:
+
+cd ~/concourse-pipeline
+
+cat > pipeline-with-monitoring.yml << 'EOF'
+resources:
+- name: app-source
+  type: git
+  source:
+    uri: file:///tmp/app-source
+    branch: main
+
+jobs:
+- name: deploy-to-k8s
+  plan:
+  - get: app-source
+    trigger: true
+  - task: deploy-application
+    config:
+      platform: linux
+      image_resource:
+        type: docker-image
+        source:
+          repository: alpine/k8s
+          tag: latest
+      inputs:
+      - name: app-source
+      run:
+        path: sh
+        args:
+        - -c
+        - |
+          echo "Installing kubectl..."
+          curl -LO "https://dl.k8s.io/release/v1.28.0/bin/linux/amd64/kubectl"
+          chmod +x kubectl
+          mv kubectl /usr/local/bin/
+          
+          mkdir -p ~/.kube
+          echo "$KUBECONFIG_CONTENT" > ~/.kube/config
+          
+          echo "Applying Kubernetes manifests..."
+          kubectl apply -f app-source/k8s-manifests/
+          
+          echo "Waiting for deployment..."
+          kubectl rollout status deployment/web-app --timeout=300s
+          
+          echo "Deployment completed successfully!"
+      params:
+        KUBECONFIG_CONTENT: ((kubeconfig))
+  - task: monitor-deployment
+    config:
+      platform: linux
+      image_resource:
+        type: docker-image
+        source:
+          repository: alpine/k8s
+          tag: latest
+      run:
+        path: sh
+        args:
+        - -c
+        - |
+          echo "Installing kubectl..."
+          curl -LO "https://dl.k8s.io/release/v1.28.0/bin/linux/amd64/kubectl"
+          chmod +x kubectl
+          mv kubectl /usr/local/bin/
+          
+          mkdir -p ~/.kube
+          echo "$KUBECONFIG_CONTENT" > ~/.kube/config
+          
+          echo "=== Monitoring Deployment ==="
+          echo "Deployment Status:"
+          kubectl get deployments
+          
+          echo "Pod Status:"
+          kubectl get pods
+          
+          echo "Service Status:"
+          kubectl get services
+          
+          echo "=== Health Check ==="
+          kubectl get pods -l app=web-app -o jsonpath='{.items[*].status.phase}' | grep -q "Running" && echo "✓ Pods are running" || echo "✗ Pods are not running"
+          
+          echo "=== Resource Usage ==="
+          kubectl describe deployment web-app
+      params:
+        KUBECONFIG_CONTENT: ((kubeconfig))
+
+- name: health-check
+  plan:
+  - task: check-application-health
+    config:
+      platform: linux
+      image_resource:
+        type: docker-image
+        source:
+          repository: alpine/k8s
+          tag: latest
+      run:
+        path: sh
+        args:
+        - -c
+        - |
+          echo "Installing kubectl and curl..."
+          apk add --no-cache curl
+          curl -LO "https://dl.k8s.io/release/v1.28.0/bin/linux/amd64/kubectl"
+          chmod +x kubectl
+          mv kubectl /usr/local/bin/
+          
+          mkdir -p ~/.kube
+          echo "$KUBECONFIG_CONTENT" > ~/.kube/config
+          
+          echo "=== Application Health Check ==="
+          
+          # Check if pods are ready
+          kubectl wait --for=condition=ready pod -l app=web-app --timeout=60s
+          
+          # Get service information
+          kubectl get service web-app-service
+          
+          echo "Health check completed!"
+      params:
+        KUBECONFIG_CONTENT: ((kubeconfig))
+EOF
+
+# Update pipeline with monitoring
+fly -t tutorial set-pipeline -p k8s-monitoring -c pipeline-with-monitoring.yml -l credentials.yml
+
+# Unpause pipeline
+fly -t tutorial unpause-pipeline -p k8s-monitoring
+
+# Trigger the deployment job
+fly -t tutorial trigger-job -j k8s-monitoring/deploy-to-k8s --watch
+Subtask 5.5: Continuous Monitoring Setup
+Set up continuous monitoring with a watch script:
+
+cat > continuous-monitor.sh << 'EOF'
+#!/bin/bash
+
+echo "Starting continuous monitoring (Press Ctrl+C to stop)..."
+echo
+
+while true; do
+    clear
+    echo "=== Continuous Kubernetes Monitoring ==="
+    echo "Time: $(date)"
+    echo "Press Ctrl+C to stop monitoring"
+    echo
+    
+    echo "=== Deployment Status ==="
+    kubectl get deployments
+    echo
+    
+    echo "=== Pod Status ==="
+    kubectl get pods -o wide
+    echo
+    
+    echo "=== Service Status ==="
+    kubectl get services
+    echo
+    
+    echo "=== Recent Events ==="
+    kubectl get events --sort-by=.metadata.creationTimestamp | tail -5
+    echo
+    
+    sleep 10
+done
+EOF
+
+chmod +x continuous-monitor.sh
+
+# Run continuous monitoring (optional - run in background)
+# ./continuous-monitor.sh &
+Task 6: Testing and Validation
+Subtask 6.1: Validate Pipeline Execution
+Test the complete pipeline workflow:
+
+# Check pipeline status
+fly -t tutorial pipelines
+
+# Get job history
+fly -t tutorial builds -j k8s-monitoring/deploy-to-k8s
+
+# Trigger health check job
+fly -t tutorial trigger-job -j k8s-monitoring/health-check --watch
+Subtask 6.2: Test Application Updates
+Test the pipeline with application updates:
+
+# Update application
+cd ~/k8s-app
+echo '<p>Updated at: '$(date)'</p>' >> index.html
+
+# Commit changes
+git add .
+git commit -m "Update application with timestamp"
+
+# Update bare repository
+cd ~/
+rm -rf app-source.git
+git clone --bare k8s-app app-source.git
+
+# Rebuild and reload image
+cd ~/k8s-app
+docker build -t web-app:latest .
+minikube image load web-app:latest
+
+# Trigger pipeline
+fly -t tutorial trigger-job -j k8s-monitoring/deploy-to-k8s --watch
+Subtask 6.3: Verify Deployment
+Verify the updated deployment:
+
+# Check rollout status
+kubectl rollout status deployment/web-app
+
+# Test updated application
+curl http://$(minikube ip):30080
+
+# Check deployment history
+kubectl rollout history deployment/web-app
+Troubleshooting Common Issues
+Issue 1: Minikube Start Problems
+# If Minikube fails to start
+minikube delete
+minikube start --driver=docker --memory=4096 --cpus=2 --force
+
+# Check Docker service
+sudo systemctl status docker
+sudo systemctl start docker
+Issue 2: Concourse Connection Issues
+# Restart Concourse services
+cd ~/concourse-lab
+docker-compose down
+docker-compose up -d
+
+# Check service logs
+docker-compose logs concourse-web
+docker-compose logs concourse-worker
+Issue 3: Pipeline Execution Failures
+# Check worker status
+fly -t tutorial workers
+
+# View job logs
+fly -t tutorial watch -j k8s-monitoring/deploy-to-k8s
+
+# Check Kubernetes cluster
+kubectl cluster-info
+kubectl get nodes
+Issue 4: Image Pull Issues
+# Verify image is loaded in Minikube
+minikube image ls | grep web-app
+
+# Reload image if necessary
+docker build -t web-app:latest ~/k8s-app/
+minikube image load web-app:latest
+Lab Cleanup
+When you're finished with the lab, clean up resources:
+
+# Delete Kubernetes resources
+kubectl delete -f ~/k8s-app/k8s-manifests/
+
+# Stop Concourse
+cd ~/concourse-lab
+docker-compose down
+
+# Stop Minikube
+minikube stop
+
+# Clean up Docker images (optional)
+docker system prune -f
+
+# Remove lab directories (optional)
+# rm -rf ~/concourse-lab ~/k8s-app ~/concourse-pipeline ~/monitoring
+Conclusion
+In this lab, you successfully accomplished the following:
+
+Key Achievements:
+
+Environment Setup: You installed and configured a complete CI/CD environment with Kubernetes (Minikube) and Concourse CI on a single Linux machine.
+
+Kubernetes Integration: You learned how to integrate Concourse pipelines with Kubernetes clusters, enabling automated deployments through infrastructure as code.
+
+Pipeline Automation: You created sophisticated Concourse pipelines that automatically build, deploy, and monitor applications in Kubernetes, demonstrating the power of GitOps workflows.
+
+Monitoring and Observability: You implemented comprehensive monitoring solutions that track deployment status, application health, and resource utilization across your Kubernetes cluster.
+
+Real-World Skills: You gained hands-on experience with industry-standard tools and practices used in modern DevOps environments, including container orchestration, CI/CD automation, and infrastructure monitoring.
+
+Why This Matters:
+
+This lab demonstrates critical skills for modern software deployment and operations. The integration between CI/CD systems like Concourse and container orchestration platforms like Kubernetes represents the foundation of modern DevOps practices. These skills are essential for:
+
+Scalable Deployments: Automating application deployments reduces human error and enables consistent, repeatable releases
+Infrastructure as Code: Managing infrastructure through code and pipelines ensures reproducible and version-controlled environments
+Continuous Monitoring: Automated monitoring and health checks enable proactive issue detection and resolution
+DevOps Culture: Understanding the integration between development and operations tools facilitates better collaboration and faster delivery cycles
+The knowledge and experience gained from this lab directly applies to enterprise environments where automated, reliable, and monitored deployments are crucial for business success. You now have practical experience with the tools and processes that power modern cloud-native application delivery.

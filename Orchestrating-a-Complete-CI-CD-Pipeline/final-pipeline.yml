@@ -1,0 +1,179 @@
+resources:
+- name: source-timer
+  type: time
+  source:
+    interval: 3m
+
+jobs:
+- name: full-cicd-pipeline
+  plan:
+  - get: source-timer
+    trigger: true
+  
+  - task: preparation
+    config:
+      platform: linux
+      image_resource:
+        type: registry-image
+        source:
+          repository: alpine
+          tag: latest
+      run:
+        path: sh
+        args:
+        - -c
+        - |
+          echo "=== CI/CD Pipeline Started ==="
+          echo "Timestamp: $(date)"
+          echo "Pipeline: full-cicd-pipeline"
+          echo "================================"
+
+  - task: source-checkout-and-test
+    config:
+      platform: linux
+      image_resource:
+        type: registry-image
+        source:
+          repository: node
+          tag: 18-alpine
+      run:
+        path: sh
+        args:
+        - -c
+        - |
+          apk add --no-cache git
+          
+          echo "=== Checking out source code ==="
+          git clone file:///home/ubuntu/sample-app source
+          cd source
+          
+          echo "=== Installing dependencies ==="
+          npm ci
+          
+          echo "=== Running unit tests ==="
+          npm test
+          
+          echo "=== Code quality checks passed ==="
+
+  - task: build-and-package
+    privileged: true
+    config:
+      platform: linux
+      image_resource:
+        type: registry-image
+        source:
+          repository: docker
+          tag: latest
+      run:
+        path: sh
+        args:
+        - -c
+        - |
+          apk add --no-cache git
+          
+          echo "=== Building application ==="
+          git clone file:///home/ubuntu/sample-app source
+          cd source
+          
+          BUILD_NUMBER=$(date +%Y%m%d%H%M%S)
+          echo "Build Number: $BUILD_NUMBER"
+          
+          docker build -t sample-app:$BUILD_NUMBER .
+          docker tag sample-app:$BUILD_NUMBER sample-app:latest
+          
+          echo "=== Docker image built successfully ==="
+
+  - task: deploy-to-production
+    privileged: true
+    config:
+      platform: linux
+      image_resource:
+        type: registry-image
+        source:
+          repository: docker
+          tag: latest
+      run:
+        path: sh
+        args:
+        - -c
+        - |
+          apk add --no-cache git curl
+          
+          echo "=== Deploying to production ==="
+          git clone file:///home/ubuntu/sample-app source
+          cd source
+          
+          # Stop existing production container
+          docker stop sample-app-prod 2>/dev/null || true
+          docker rm sample-app-prod 2>/dev/null || true
+          
+          # Deploy new version
+          docker run -d --name sample-app-prod -p 3003:3000 sample-app:latest
+          
+          echo "=== Running deployment verification ==="
+          sleep 15
+          
+          # Health check
+          if curl -f http://localhost:3003/health; then
+            echo "=== Deployment successful ==="
+            echo "Application is running on port 3003"
+          else
+            echo "=== Deployment failed ==="
+            exit 1
+          fi
+
+  - task: post-deployment-tests
+    config:
+      platform: linux
+      image_resource:
+        type: registry-image
+        source:
+          repository: alpine
+          tag: latest
+      run:
+        path: sh
+        args:
+        - -c
+        - |
+          apk add --no-cache curl
+          
+          echo "=== Running post-deployment tests ==="
+          
+          # Test main endpoint
+          if curl -f http://localhost:3003/; then
+            echo "✓ Main endpoint test passed"
+          else
+            echo "✗ Main endpoint test failed"
+            exit 1
+          fi
+          
+          # Test health endpoint
+          if curl -f http://localhost:3003/health; then
+            echo "✓ Health endpoint test passed"
+          else
+            echo "✗ Health endpoint test failed"
+            exit 1
+          fi
+          
+          echo "=== All post-deployment tests passed ==="
+          echo "=== CI/CD Pipeline completed successfully ==="
+
+on_failure:
+  task: failure-notification
+  config:
+    platform: linux
+    image_resource:
+      type: registry-image
+      source:
+        repository: alpine
+        tag: latest
+    run:
+      path: sh
+      args:
+      - -c
+      - |
+        echo "=== PIPELINE FAILURE DETECTED ==="
+        echo "Timestamp: $(date)"
+        echo "Pipeline: full-cicd-pipeline"
+        echo "Please check the logs for details"
+        echo "================================"

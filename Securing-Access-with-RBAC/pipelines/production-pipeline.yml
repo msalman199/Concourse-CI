@@ -1,0 +1,26 @@
+resources:
+  - name: production-source
+    type: git
+    source:
+      uri: https://github.com      branch: main
+
+jobs:
+  - name: deploy-production
+    plan:
+      - get: production-source
+        trigger: false
+      - task: deploy-task
+        config:
+          platform: linux
+          image_resource:
+            type: registry-image
+            source:
+              repository: alpine
+              tag: latest
+          inputs:
+            - name: production-source
+          run:
+            path: sh
+            args:
+              - -c
+              - echo Production deployment completed successfully!

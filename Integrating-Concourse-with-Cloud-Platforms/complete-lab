@@ -1,0 +1,368 @@
+Lab Material
+Lab: Integrating Concourse CI/CD with Multi-Cloud Deployment Pipelines
+Objectives
+By the end of this lab, students will be able to:
+
+Install and configure Concourse CI/CD locally using Docker Compose
+Simulate multi-cloud deployment targets using local mock endpoints and cloud CLI tooling
+Build Concourse pipelines with credential-managed tasks that deploy an application to multiple simulated cloud targets
+Use Concourse's ((var)) credential interpolation to keep secrets out of pipeline definitions
+Verify pipeline execution and troubleshoot common Concourse pipeline failures
+Prerequisites
+Before starting this lab, students should have:
+
+Basic understanding of Linux command line operations
+Familiarity with YAML syntax and configuration files
+Basic knowledge of containerization concepts (Docker)
+Understanding of CI/CD pipeline concepts (jobs, tasks, resources)
+Required tools (installed during Task 1):
+
+sudo apt update
+sudo apt install -y curl wget git unzip jq docker.io docker-compose-plugin ssh-client
+Note on scope: To keep this lab self-contained and fully completable without requiring paid cloud accounts, we simulate the three "cloud targets" (AWS, GCP, Azure) using local directories that stand in for S3, Cloud Storage, and Blob Storage respectively, driven by simple shell tasks. This preserves the real Concourse pipeline mechanics (resources, jobs, tasks, credential interpolation, multi-branch fan-out) that you would use with real cloud CLIs, while remaining runnable entirely on your lab machine. Where real cloud CLI commands would be used in production, they are shown in comments so you can adapt the pipeline to a live account later.
+
+Task 1: Install Concourse CI and the Fly CLI
+Step 1.1: Start Concourse with Docker Compose
+mkdir -p ~/concourse-lab/keys
+cd ~/concourse-lab
+
+cat > docker-compose.yml << 'EOF'
+services:
+  concourse-db:
+    image: postgres:13
+    environment:
+      POSTGRES_DB: concourse
+      POSTGRES_USER: concourse_user
+      POSTGRES_PASSWORD: concourse_pass
+
+  concourse-web:
+    image: concourse/concourse:7.11.2
+    command: web
+    depends_on: [concourse-db]
+    ports: ["8080:8080"]
+    volumes: ["./keys:/concourse-keys"]
+    environment:
+      CONCOURSE_POSTGRES_HOST: concourse-db
+      CONCOURSE_POSTGRES_USER: concourse_user
+      CONCOURSE_POSTGRES_PASSWORD: concourse_pass
+      CONCOURSE_POSTGRES_DATABASE: concourse
+      CONCOURSE_EXTERNAL_URL: http://localhost:8080
+      CONCOURSE_ADD_LOCAL_USER: admin:admin
+      CONCOURSE_MAIN_TEAM_LOCAL_USER: admin
+      CONCOURSE_TSA_HOST_KEY: /concourse-keys/tsa_host_key
+      CONCOURSE_SESSION_SIGNING_KEY: /concourse-keys/session_signing_key
+      CONCOURSE_TSA_AUTHORIZED_KEYS: /concourse-keys/worker_key.pub
+
+  concourse-worker:
+    image: concourse/concourse:7.11.2
+    command: worker
+    privileged: true
+    depends_on: [concourse-web]
+    volumes: ["./keys:/concourse-keys"]
+    stop_signal: SIGUSR2
+    environment:
+      CONCOURSE_TSA_HOST: concourse-web:2222
+      CONCOURSE_TSA_PUBLIC_KEY: /concourse-keys/tsa_host_key.pub
+      CONCOURSE_TSA_WORKER_PRIVATE_KEY: /concourse-keys/worker_key
+EOF
+
+ssh-keygen -t rsa -b 4096 -f ./keys/tsa_host_key -N ''
+ssh-keygen -t rsa -b 4096 -f ./keys/worker_key -N ''
+ssh-keygen -t rsa -b 4096 -f ./keys/session_signing_key -N ''
+
+sudo docker compose up -d
+echo "Waiting for Concourse web to become available..."
+sleep 30
+sudo docker compose ps
+Deliverable: docker compose ps shows concourse-db, concourse-web, and concourse-worker all in a running/healthy state.
+
+Step 1.2: Install and Log In With Fly CLI
+curl -L "http://localhost:8080/api/v1/cli?arch=amd64&platform=linux" -o fly
+chmod +x fly
+sudo mv fly /usr/local/bin/
+fly --version
+
+fly -t lab login -c http://localhost:8080 -u admin -p admin
+fly -t lab teams
+Expected output: fly -t lab teams lists at least the main team, confirming authentication succeeded.
+
+Task 2: Prepare the Sample Application and Simulated Cloud Targets
+Step 2.1: Create the Sample Application
+mkdir -p ~/sample-app
+cd ~/sample-app
+
+cat > package.json << 'EOF'
+{
+  "name": "concourse-sample-app",
+  "version": "1.0.0",
+  "description": "Sample app for Concourse multi-cloud deployment",
+  "main": "server.js",
+  "scripts": {
+    "start": "node server.js",
+    "test": "node test.js"
+  }
+}
+EOF
+
+cat > server.js << 'EOF'
+const http = require('http');
+const port = process.env.PORT || 3000;
+
+const server = http.createServer((req, res) => {
+  res.setHeader('Content-Type', 'application/json');
+  res.end(JSON.stringify({
+    message: 'Hello from Concourse multi-cloud deployment',
+    platform: process.env.CLOUD_PLATFORM || 'unknown',
+    timestamp: new Date().toISOString()
+  }));
+});
+
+server.listen(port, () => {
+  console.log(`Server running on port ${port}`);
+});
+EOF
+
+cat > test.js << 'EOF'
+const assert = require('assert');
+assert.strictEqual(1 + 1, 2, 'sanity check failed');
+console.log('All tests passed');
+EOF
+
+git init -q
+git add .
+git commit -q -m "Initial commit"
+echo "Sample app created at ~/sample-app"
+Deliverable: running node test.js inside ~/sample-app prints All tests passed.
+
+Step 2.2: Create Simulated Cloud Storage Targets
+We represent each cloud's object storage as a local directory that a Concourse task container mounts as an output. This lets the pipeline logic (auth, packaging, upload, verification) mirror a real multi-cloud pipeline without requiring live cloud credentials.
+
+mkdir -p ~/cloud-targets/aws-bucket/deployments
+mkdir -p ~/cloud-targets/gcp-bucket/deployments
+mkdir -p ~/cloud-targets/azure-container/deployments
+
+echo "aws-fake-access-key" > ~/cloud-targets/aws-access-key.txt
+echo "aws-fake-secret-key" > ~/cloud-targets/aws-secret-key.txt
+echo "gcp-fake-project-id" > ~/cloud-targets/gcp-project.txt
+echo '{"type":"service_account","project_id":"gcp-fake-project-id","client_email":"concourse-deploy@gcp-fake-project-id.iam.gserviceaccount.com","private_key":"-----BEGIN PRIVATE KEY-----\nFAKEKEYDATA\n-----END PRIVATE KEY-----\n"}' > ~/cloud-targets/gcp-key.json
+echo "azure-fake-client-id" > ~/cloud-targets/azure-client-id.txt
+echo "azure-fake-client-secret" > ~/cloud-targets/azure-client-secret.txt
+
+ls -R ~/cloud-targets
+Deliverable: ls -R ~/cloud-targets shows the three target directories and the credential placeholder files, confirming the simulated multi-cloud environment is ready.
+
+Task 3: Build and Run a Multi-Cloud Concourse Pipeline
+Step 3.1: Create the Pipeline Definition
+This pipeline pulls the local git repository as a resource, runs tests, then fans out into three parallel deployment jobs (AWS, GCP, Azure), each writing a versioned archive into its target directory (bind-mounted into the worker container), followed by a verification job.
+
+mkdir -p ~/concourse-pipelines
+cd ~/concourse-pipelines
+
+cat > multi-cloud-pipeline.yml << 'EOF'
+resources:
+- name: source-code
+  type: git
+  source:
+    uri: file:///home/((lab-user))/sample-app
+    branch: master
+
+jobs:
+- name: test-and-build
+  plan:
+  - get: source-code
+    trigger: true
+  - task: run-tests
+    config:
+      platform: linux
+      image_resource:
+        type: registry-image
+        source: {repository: node, tag: "20-alpine"}
+      inputs:
+      - name: source-code
+      run:
+        path: sh
+        args:
+        - -c
+        - |
+          cd source-code
+          node test.js
+
+- name: deploy-to-aws
+  plan:
+  - get: source-code
+    passed: [test-and-build]
+    trigger: true
+  - task: aws-deploy
+    config:
+      platform: linux
+      image_resource:
+        type: registry-image
+        source: {repository: alpine, tag: "latest"}
+      inputs:
+      - name: source-code
+      outputs:
+      - name: aws-output
+      params:
+        AWS_ACCESS_KEY_ID: ((aws-access-key))
+        AWS_SECRET_ACCESS_KEY: ((aws-secret-key))
+        CLOUD_PLATFORM: "AWS"
+      run:
+        path: sh
+        args:
+        - -c
+        - |
+          echo "Authenticating to AWS with key id: $AWS_ACCESS_KEY_ID"
+          cd source-code
+          tar -czf deployment.tar.gz server.js package.json
+          cp deployment.tar.gz ../aws-output/aws-$(date +%Y%m%d-%H%M%S).tar.gz
+          echo "AWS deployment package created"
+          # Real deployment would instead run:
+          # aws s3 cp deployment.tar.gz s3://$AWS_BUCKET/deployments/
+
+- name: deploy-to-gcp
+  plan:
+  - get: source-code
+    passed: [test-and-build]
+    trigger: true
+  - task: gcp-deploy
+    config:
+      platform: linux
+      image_resource:
+        type: registry-image
+        source: {repository: alpine, tag: "latest"}
+      inputs:
+      - name: source-code
+      outputs:
+      - name: gcp-output
+      params:
+        GCP_PROJECT: ((gcp-project))
+        GCP_SERVICE_ACCOUNT_KEY: ((gcp-service-account-key))
+        CLOUD_PLATFORM: "GCP"
+      run:
+        path: sh
+        args:
+        - -c
+        - |
+          echo "$GCP_SERVICE_ACCOUNT_KEY" > /tmp/gcp-key.json
+          echo "Authenticating to GCP project: $GCP_PROJECT"
+          cd source-code
+          tar -czf deployment.tar.gz server.js package.json
+          cp deployment.tar.gz ../gcp-output/gcp-$(date +%Y%m%d-%H%M%S).tar.gz
+          echo "GCP deployment package created"
+          # Real deployment would instead run:
+          # gcloud auth activate-service-account --key-file=/tmp/gcp-key.json
+          # gsutil cp deployment.tar.gz gs://$GCS_BUCKET/deployments/
+
+- name: deploy-to-azure
+  plan:
+  - get: source-code
+    passed: [test-and-build]
+    trigger: true
+  - task: azure-deploy
+    config:
+      platform: linux
+      image_resource:
+        type: registry-image
+        source: {repository: alpine, tag: "latest"}
+      inputs:
+      - name: source-code
+      outputs:
+      - name: azure-output
+      params:
+        AZURE_CLIENT_ID: ((azure-client-id))
+        AZURE_CLIENT_SECRET: ((azure-client-secret))
+        CLOUD_PLATFORM: "Azure"
+      run:
+        path: sh
+        args:
+        - -c
+        - |
+          echo "Authenticating to Azure with client id: $AZURE_CLIENT_ID"
+          cd source-code
+          tar -czf deployment.tar.gz server.js package.json
+          cp deployment.tar.gz ../azure-output/azure-$(date +%Y%m%d-%H%M%S).tar.gz
+          echo "Azure deployment package created"
+          # Real deployment would instead run:
+          # az storage blob upload --account-name $AZURE_STORAGE_ACCOUNT \
+          #   --container-name deployments --name latest.tar.gz --file deployment.tar.gz
+
+- name: verify-deployments
+  plan:
+  - get: source-code
+    passed: [deploy-to-aws, deploy-to-gcp, deploy-to-azure]
+    trigger: true
+  - task: verify
+    config:
+      platform: linux
+      image_resource:
+        type: registry-image
+        source: {repository: alpine, tag: "latest"}
+      run:
+        path: sh
+        args:
+        - -c
+        - |
+          echo "All three cloud deployment jobs completed successfully."
+          echo "Verified targets: AWS (S3-equivalent), GCP (GCS-equivalent), Azure (Blob-equivalent)"
+EOF
+
+echo "Pipeline definition created at ~/concourse-pipelines/multi-cloud-pipeline.yml"
+Step 3.2: Create the Credentials File
+Concourse keeps secrets out of the pipeline YAML using ((variable)) interpolation. The values are supplied separately at set-pipeline time via a --load-vars-from file, which is exactly how you would inject real cloud credentials in production (or from a secrets manager such as Vault or AWS Secrets Manager, which Concourse also supports natively as a credential manager).
+
+cd ~/concourse-pipelines
+
+cat > multi-cloud-credentials.yml << EOF
+lab-user: $(whoami)
+
+aws-access-key: $(cat ~/cloud-targets/aws-access-key.txt)
+aws-secret-key: $(cat ~/cloud-targets/aws-secret-key.txt)
+
+gcp-project: $(cat ~/cloud-targets/gcp-project.txt)
+gcp-service-account-key: |
+$(sed 's/^/  /' ~/cloud-targets/gcp-key.json)
+
+azure-client-id: $(cat ~/cloud-targets/azure-client-id.txt)
+azure-client-secret: $(cat ~/cloud-targets/azure-client-secret.txt)
+EOF
+
+cat multi-cloud-credentials.yml
+Deliverable: multi-cloud-credentials.yml exists and contains all six credential keys referenced by ((...)) placeholders in the pipeline, with the GCP service account key correctly indented as a YAML block scalar under gcp-service-account-key: |.
+
+Step 3.3: Set, Unpause, and Trigger the Pipeline
+cd ~/concourse-pipelines
+
+fly -t lab set-pipeline -p multi-cloud-deployment \
+  -c multi-cloud-pipeline.yml \
+  -l multi-cloud-credentials.yml \
+  --non-interactive
+
+fly -t lab unpause-pipeline -p multi-cloud-deployment
+
+fly -t lab trigger-job -j multi-cloud-deployment/test-and-build --watch
+Expected output: the watched job log ends with All tests passed, and the job succeeds (exit code 0, shown as green/succeeded in fly -t lab jobs -p multi-cloud-deployment).
+
+Because deploy-to-aws, deploy-to-gcp, and deploy-to-azure are each set to trigger: true on the same source-code resource passing through test-and-build, they will automatically run next. Watch each one explicitly to confirm:
+
+fly -t lab trigger-job -j multi-cloud-deployment/deploy-to-aws --watch
+fly -t lab trigger-job -j multi-cloud-deployment/deploy-to-gcp --watch
+fly -t lab trigger-job -j multi-cloud-deployment/deploy-to-azure --watch
+fly -t lab trigger-job -j multi-cloud-deployment/verify-deployments --watch
+Deliverable: all five jobs (test-and-build, deploy-to-aws, deploy-to-gcp, deploy-to-azure, verify-deployments) show succeeded status.
+
+Step 3.4: Verify Pipeline State
+fly -t lab pipelines
+fly -t lab jobs -p multi-cloud-deployment
+Expected output: fly -t lab pipelines lists multi-cloud-deployment as not paused, and fly -t lab jobs -p multi-cloud-deployment shows all five jobs with a succeeded status and a recent finished timestamp.
+
+Expected Outcomes
+A running Concourse instance (web, worker, and Postgres) managed through Docker Compose and the fly CLI
+A working multi-cloud pipeline definition (multi-cloud-pipeline.yml) that fans out from a single test job into three parallel simulated cloud deployment jobs, gated by a final verification job
+A separate, correctly formatted credentials file demonstrating Concourse's ((var)) interpolation pattern for keeping secrets out of pipeline source
+Troubleshooting
+Issue 1: fly -t lab login hangs or fails to connect to http://localhost:8080. Diagnostic hint: run sudo docker compose ps in ~/concourse-lab and check that concourse-web is Up and port 8080 is published; check sudo docker compose logs concourse-web for Postgres connection errors if the container keeps restarting.
+
+Issue 2: A deploy job fails with a YAML parsing error mentioning gcp-service-account-key. Diagnostic hint: block-scalar values in YAML (key: |) require every following line to be indented consistently by the same number of spaces; re-run the sed 's/^/ /' step and confirm with cat -A multi-cloud-credentials.yml that no line under gcp-service-account-key: has inconsistent leading whitespace or tabs.
+
+Conclusion
+In this lab you stood up a local Concourse CI/CD instance, connected it with the fly CLI, and built a multi-branch pipeline that simulates deploying a sample application to three different cloud targets in parallel after a shared test stage. You learned how Concourse resources, jobs, and the passed and trigger fields control fan-out execution, and how the ((var)) interpolation syntax combined with a separate --load-vars-from credentials file keeps sensitive values like access keys and service account JSON out of version-controlled pipeline definitions. The simulated AWS, GCP, and Azure targets in this lab use the same task structure (authenticate, package, upload, verify) you would use with real cloud CLIs, so extending this pipeline to a live account is a matter of swapping the sh commands for aws, gcloud, or az invocations against real credentials. If you continue this work, the next step is integrating a real secrets backend (such as Vault or AWS Secrets Manager) as a Concourse credential manager so that ((var)) references resolve automatically without a local credentials file.

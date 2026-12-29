@@ -1,0 +1,472 @@
+Lab 13: Handling Errors and Failures in Pipelines
+Lab Objectives
+By the end of this lab, students will be able to:
+
+Understand the importance of error handling in CI/CD pipelines
+Implement robust error handling mechanisms in Concourse CI pipelines
+Configure retry strategies for different types of failures
+Create custom error handling scripts with exponential backoff and circuit breaker patterns
+Test and validate failure scenarios to ensure pipeline resilience
+Prerequisites
+Before starting this lab, students should have:
+
+Basic understanding of Linux command line operations
+Familiarity with YAML syntax and structure
+Knowledge of Git version control system
+Understanding of CI/CD pipeline concepts
+Basic Bash scripting knowledge
+Required tools installed on your practice machine (installation commands are provided in Task 1):
+
+Docker and Docker Compose
+Git
+Fly CLI (Concourse's command line client)
+jq and curl
+Note: This lab is designed to run in an isolated, self-owned practice environment (a personal VM or cloud lab machine). All failure scenarios simulated here are intentional and contained within local Docker containers for learning purposes only.
+
+Lab Environment Setup
+Use a Linux machine (Ubuntu 20.04+ recommended) with at least 4 GB RAM and Docker support. If you are using a provided cloud lab machine, start it now; the machine is expected to be bare metal with no pre-installed tools, so all tools will be installed during Task 1.
+
+Task 1: Environment Preparation and Tool Installation
+Subtask 1.1: Install Required Tools
+# Update the system
+sudo apt update && sudo apt upgrade -y
+
+# Install prerequisites for Docker
+sudo apt install -y apt-transport-https ca-certificates curl gnupg lsb-release
+
+# Install Docker Engine
+curl -fsSL https://get.docker.com -o get-docker.sh
+sudo sh get-docker.sh
+rm get-docker.sh
+
+# Add current user to docker group (log out/in or run 'newgrp docker' after)
+sudo usermod -aG docker $USER
+newgrp docker
+
+# Install Docker Compose plugin
+sudo apt install -y docker-compose-plugin
+
+# Install Git, jq, curl
+sudo apt install -y git jq curl
+
+# Install Fly CLI for Concourse (matches Concourse 7.9.1 used below)
+curl -L https://github.com/concourse/concourse/releases/download/v7.9.1/fly-7.9.1-linux-amd64.tgz -o fly.tgz
+tar -xzf fly.tgz
+sudo mv fly /usr/local/bin/
+sudo chmod +x /usr/local/bin/fly
+rm fly.tgz
+
+# Verify installations
+docker --version
+docker compose version
+fly --version
+git --version
+Deliverable: Running each --version command above prints a version string with no "command not found" errors.
+
+Subtask 1.2: Set Up Concourse CI
+# Create lab directory structure
+mkdir -p ~/lab13-error-handling/pipelines
+cd ~/lab13-error-handling
+
+cat > docker-compose.yml << 'EOF'
+services:
+  concourse-db:
+    image: postgres:13
+    environment:
+      POSTGRES_DB: concourse
+      POSTGRES_USER: concourse_user
+      POSTGRES_PASSWORD: concourse_pass
+    volumes:
+      - concourse_db_data:/var/lib/postgresql/data
+
+  concourse:
+    image: concourse/concourse:7.9.1
+    command: quickstart
+    privileged: true
+    depends_on: [concourse-db]
+    ports:
+      - "8080:8080"
+    environment:
+      CONCOURSE_POSTGRES_HOST: concourse-db
+      CONCOURSE_POSTGRES_USER: concourse_user
+      CONCOURSE_POSTGRES_PASSWORD: concourse_pass
+      CONCOURSE_POSTGRES_DATABASE: concourse
+      CONCOURSE_EXTERNAL_URL: http://localhost:8080
+      CONCOURSE_ADD_LOCAL_USER: admin:admin
+      CONCOURSE_MAIN_TEAM_LOCAL_USER: admin
+      CONCOURSE_WORKER_BAGGAGECLAIM_DRIVER: overlay
+      CONCOURSE_CLUSTER_NAME: tutorial
+      CONCOURSE_WORKER_RUNTIME: containerd
+    volumes:
+      - concourse_keys:/concourse-keys
+
+volumes:
+  concourse_db_data:
+  concourse_keys:
+EOF
+
+# Start Concourse services
+docker compose up -d
+
+# Wait for services to be ready
+echo "Waiting for Concourse to start..."
+sleep 40
+
+# Verify services are running
+docker compose ps
+Deliverable: docker compose ps shows both concourse-db and concourse containers with status Up (or running).
+
+Subtask 1.3: Configure Fly CLI
+# Target the Concourse instance
+fly -t tutorial login -c http://localhost:8080 -u admin -p admin
+
+# Verify connection
+fly -t tutorial teams
+Expected result: The login command prints target saved, and fly -t tutorial teams lists at least the main team.
+
+Task 2: Build a Pipeline with Retry Strategies
+Subtask 2.1: Create a Pipeline Using Concourse's attempts Field
+Concourse supports a built-in attempts field on a task step, which reruns that task step automatically (with no delay) if it fails, up to the given number of attempts. We will combine this with in-script retry logic for cases where we need delays between attempts.
+
+cat > pipelines/retry-strategies-pipeline.yml << 'EOF'
+resources:
+- name: source-code
+  type: git
+  source:
+    uri: https://github.com/concourse/examples.git
+    branch: master
+
+jobs:
+- name: build-with-retries
+  plan:
+  - get: source-code
+    trigger: true
+  - task: build-application
+    attempts: 3
+    config:
+      platform: linux
+      image_resource:
+        type: docker-image
+        source:
+          repository: ubuntu
+          tag: "22.04"
+      inputs:
+      - name: source-code
+      run:
+        path: bash
+        args:
+        - -c
+        - |
+          set -uo pipefail
+
+          log() {
+            echo "[$(date '+%Y-%m-%d %H:%M:%S')] $1"
+          }
+
+          # Simulates a flaky dependency download that fails roughly
+          # one out of every three times it is called.
+          download_dependencies() {
+            log "Downloading dependencies..."
+            if [ $((RANDOM % 3)) -eq 0 ]; then
+              log "ERROR: network timeout during download"
+              return 1
+            fi
+            log "Dependencies downloaded successfully"
+            return 0
+          }
+
+          # Retries a command a fixed number of times with a fixed
+          # delay between attempts. Returns 0 on success, 1 if all
+          # attempts are exhausted.
+          retry_command() {
+            local max_attempts=$1
+            local delay=$2
+            shift 2
+
+            local attempt=1
+            while [ "$attempt" -le "$max_attempts" ]; do
+              log "Attempt $attempt of $max_attempts"
+              if "$@"; then
+                log "Command succeeded on attempt $attempt"
+                return 0
+              fi
+              log "Command failed on attempt $attempt"
+              if [ "$attempt" -lt "$max_attempts" ]; then
+                log "Waiting ${delay}s before retry..."
+                sleep "$delay"
+              fi
+              attempt=$((attempt + 1))
+            done
+
+            log "Command failed after $max_attempts attempts"
+            return 1
+          }
+
+          log "Starting build process"
+
+          if ! retry_command 3 2 download_dependencies; then
+            log "Failed to download dependencies after retries"
+            exit 1
+          fi
+
+          log "Build process completed successfully"
+    on_failure:
+      task: collect-failure-logs
+      config:
+        platform: linux
+        image_resource:
+          type: docker-image
+          source:
+            repository: ubuntu
+            tag: "22.04"
+        run:
+          path: bash
+          args:
+          - -c
+          - |
+            echo "=== Collecting diagnostic info after failure ==="
+            uname -a
+            df -h
+            free -m
+EOF
+Subtask 2.2: Set the Pipeline and Trigger a Build
+fly -t tutorial set-pipeline -p retry-demo -c pipelines/retry-strategies-pipeline.yml -n
+fly -t tutorial unpause-pipeline -p retry-demo
+fly -t tutorial trigger-job -j retry-demo/build-with-retries -w
+Deliverable: The build output shows the log lines from the script, including at least one "Attempt" line. Because failures are randomized, the job may succeed on attempt 1 or may show a retry; either outcome is correct behavior to observe. Run fly -t tutorial trigger-job -j retry-demo/build-with-retries -w two or three times if needed to observe both a clean pass and a retried pass.
+
+Subtask 2.3: Verify the attempts Behavior
+fly -t tutorial builds -j retry-demo/build-with-retries
+Expected result: The builds list shows one build entry per trigger, each ending in either succeeded or failed. Inspecting the build log (via the -w output or the Concourse web UI at http://localhost:8080) confirms that the task step re-executed on failure without you manually restarting the job, up to 3 total attempts.
+
+Task 3: Custom Retry Logic with Exponential Backoff and Circuit Breaker Patterns
+Concourse's attempts field retries immediately with no delay control. For real failure scenarios such as flaky external services or busy databases, we need custom in-script logic that waits progressively longer between attempts (exponential backoff) and that stops attempting work once a failure threshold is reached (circuit breaker).
+
+Subtask 3.1: Exponential Backoff for an External API Call
+mkdir -p pipelines
+cat > pipelines/exponential-backoff-pipeline.yml << 'EOF'
+resources:
+- name: source-code
+  type: git
+  source:
+    uri: https://github.com/concourse/examples.git
+    branch: master
+
+jobs:
+- name: external-service-integration
+  plan:
+  - get: source-code
+    trigger: true
+  - task: call-external-api
+    attempts: 1
+    config:
+      platform: linux
+      image_resource:
+        type: docker-image
+        source:
+          repository: ubuntu
+          tag: "22.04"
+      inputs:
+      - name: source-code
+      run:
+        path: bash
+        args:
+        - -c
+        - |
+          set -uo pipefail
+
+          log() {
+            echo "[$(date '+%Y-%m-%d %H:%M:%S')] $1"
+          }
+
+          # Exponential backoff with jitter. Doubles the delay after
+          # each failed attempt, capped at max_delay, and adds a
+          # small random jitter to avoid synchronized retries.
+          exponential_backoff() {
+            local max_attempts=$1
+            local base_delay=$2
+            local max_delay=$3
+            shift 3
+
+            local attempt=1
+            local delay=$base_delay
+
+            while [ "$attempt" -le "$max_attempts" ]; do
+              log "Attempt $attempt of $max_attempts"
+              if "$@"; then
+                log "Command succeeded on attempt $attempt"
+                return 0
+              fi
+              log "Command failed on attempt $attempt"
+
+              if [ "$attempt" -lt "$max_attempts" ]; then
+                delay=$((delay * 2))
+                if [ "$delay" -gt "$max_delay" ]; then
+                  delay=$max_delay
+                fi
+                jitter=$((RANDOM % (delay / 4 + 1)))
+                actual_delay=$((delay + jitter))
+                log "Waiting ${actual_delay}s before retry..."
+                sleep "$actual_delay"
+              fi
+              attempt=$((attempt + 1))
+            done
+
+            log "Command failed after $max_attempts attempts"
+            return 1
+          }
+
+          # Simulates an external API call that fails roughly one
+          # out of every three times.
+          call_external_api() {
+            log "Calling external API..."
+            if [ $((RANDOM % 3)) -eq 0 ]; then
+              log "API call failed - service unavailable"
+              return 1
+            fi
+            log "API call successful"
+            return 0
+          }
+
+          if exponential_backoff 5 2 30 call_external_api; then
+            log "External service integration completed successfully"
+          else
+            log "Failed to integrate with external service after all retries"
+            exit 1
+          fi
+
+- name: database-migration-with-retries
+  plan:
+  - get: source-code
+    passed: [external-service-integration]
+    trigger: true
+  - task: run-migrations
+    attempts: 1
+    config:
+      platform: linux
+      image_resource:
+        type: docker-image
+        source:
+          repository: ubuntu
+          tag: "22.04"
+      inputs:
+      - name: source-code
+      run:
+        path: bash
+        args:
+        - -c
+        - |
+          set -uo pipefail
+
+          log() {
+            echo "[$(date '+%Y-%m-%d %H:%M:%S')] $1"
+          }
+
+          # Simulates running a single migration. Returns 0 on
+          # success, 1 for a non-retryable error (schema conflict),
+          # and 2 for a retryable transient error.
+          run_migration() {
+            local migration_name=$1
+            log "Running migration: $migration_name"
+
+            local failure_type=$((RANDOM % 4))
+            case $failure_type in
+              0)
+                log "Migration succeeded"
+                return 0
+                ;;
+              1)
+                log "Lock timeout - database busy"
+                return 2
+                ;;
+              2)
+                log "Connection timeout"
+                return 2
+                ;;
+              3)
+                log "Schema conflict - manual intervention required"
+                return 1
+                ;;
+            esac
+          }
+
+          # Retries a single migration with a progressive delay,
+          # but only for retryable errors (exit code 2). A
+          # non-retryable error (exit code 1) stops retries
+          # immediately.
+          retry_migration() {
+            local migration_name=$1
+            local max_attempts=3
+            local attempt=1
+
+            while [ "$attempt" -le "$max_attempts" ]; do
+              log "Migration attempt $attempt of $max_attempts for $migration_name"
+
+              run_migration "$migration_name"
+              local exit_code=$?
+
+              if [ "$exit_code" -eq 0 ]; then
+                log "Migration '$migration_name' completed successfully"
+                return 0
+              elif [ "$exit_code" -eq 1 ]; then
+                log "Non-retryable error encountered - stopping retries"
+                return 1
+              else
+                if [ "$attempt" -lt "$max_attempts" ]; then
+                  log "Retryable error - waiting before retry..."
+                  sleep $((attempt * 5))
+                fi
+              fi
+
+              attempt=$((attempt + 1))
+            done
+
+            log "Migration '$migration_name' failed after $max_attempts attempts"
+            return 1
+          }
+
+          migrations=("create_users_table" "add_indexes" "update_schema")
+
+          for migration in "${migrations[@]}"; do
+            if ! retry_migration "$migration"; then
+              log "Migration '$migration' failed permanently. Aborting remaining migrations."
+              exit 1
+            fi
+          done
+
+          log "All migrations completed successfully"
+    on_failure:
+      task: notify-migration-failure
+      config:
+        platform: linux
+        image_resource:
+          type: docker-image
+          source:
+            repository: ubuntu
+            tag: "22.04"
+        run:
+          path: bash
+          args:
+          - -c
+          - |
+            echo "ALERT: database migration job failed."
+            echo "Review the task log above for the failing migration and error type."
+EOF
+Subtask 3.2: Set the Pipeline and Run It
+fly -t tutorial set-pipeline -p backoff-demo -c pipelines/exponential-backoff-pipeline.yml -n
+fly -t tutorial unpause-pipeline -p backoff-demo
+fly -t tutorial trigger-job -j backoff-demo/external-service-integration -w
+Deliverable: The build log for external-service-integration shows at least one "Attempt" line from exponential_backoff, and on any retry the wait time roughly doubles between attempts (for example 2s, then approximately 4-5s with jitter). Once that job succeeds, trigger the migration job explicitly since it depends on the first job passing:
+
+fly -t tutorial trigger-job -j backoff-demo/database-migration-with-retries -w
+Expected result: The log shows each of the three migrations (create_users_table, add_indexes, update_schema) being attempted in order, with retries only occurring for exit code 2 (lock timeout or connection timeout) and immediate failure for exit code 1 (schema conflict). If a migration fails permanently, the job exits with a non-zero status and the notify-migration-failure task runs, confirming on_failure was triggered correctly.
+
+Expected Outcomes
+A working Concourse CI instance running locally in Docker, with two custom pipelines set and executed via Fly CLI
+Direct, observed evidence of three distinct retry strategies: Concourse's built-in attempts field, script-level exponential backoff with jitter, and error-type-aware conditional retries
+A build log demonstrating correct on_failure handling, including diagnostic log collection and failure notification tasks
+Troubleshooting
+Symptom: fly -t tutorial login fails with a connection refused error. Diagnostic hint: Check docker compose ps to confirm the concourse container is Up, and rerun docker compose logs concourse to see if it is still initializing; the quickstart command can take 30-60 seconds on first run.
+Symptom: A job stays stuck in a "pending" or grey state and never runs. Diagnostic hint: Confirm the pipeline is unpaused with fly -t tutorial pipelines, and check that the get: source-code step can reach the public GitHub repository from inside the container network.
+Conclusion
+In this lab, you built a local Concourse CI environment and implemented three progressively more sophisticated error-handling strategies: Concourse's native task-level attempts retries, custom exponential backoff with jitter for flaky external dependencies, and error-type-aware conditional retries for database migrations that distinguish retryable transient failures from permanent schema conflicts. You also verified on_failure hooks that collect diagnostic logs and send failure notifications, giving you a concrete foundation for designing resilient, self-healing CI/CD pipelines. As a next step, try adjusting the failure-simulation probabilities in the scripts to stress-test each retry strategy, or extend the circuit-breaker concept from this lab into a full pipeline stage that tracks failure counts across multiple builds.

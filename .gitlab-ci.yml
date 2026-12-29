@@ -1,0 +1,63 @@
+stages:
+  - build
+  - test
+  - security
+  - deploy
+
+variables:
+  PROJECT_NAME: "dependency-demo"
+  BUILD_VERSION: "1.0.0"
+
+build_application:
+  stage: build
+  script:
+    - echo "=== BUILD JOB (no dependencies) ==="
+    - ./scripts/build.sh
+    - date > build/build_timestamp.txt
+  artifacts:
+    paths:
+      - build/
+    expire_in: 1 hour
+
+unit_tests:
+  stage: test
+  needs: ["build_application"]
+  script:
+    - echo "=== UNIT TESTS (needs build_application) ==="
+    - cat build/build_timestamp.txt
+    - python3 tests/test_app.py
+
+integration_tests:
+  stage: test
+  needs: ["build_application"]
+  script:
+    - echo "=== INTEGRATION TESTS (needs build_application) ==="
+    - cat build/build_timestamp.txt
+    - python3 build/app.py
+
+security_scan:
+  stage: security
+  needs: ["unit_tests", "integration_tests"]
+  script:
+    - echo "=== SECURITY SCAN (needs unit_tests, integration_tests) ==="
+    - ./scripts/security_scan.sh
+    - echo "Security scan completed at $(date)" > reports/security_report.txt
+  artifacts:
+    paths:
+      - reports/
+    expire_in: 1 hour
+
+deploy_staging:
+  stage: deploy
+  needs: ["security_scan"]
+  script:
+    - echo "=== DEPLOY STAGING (needs security_scan) ==="
+    - cat reports/security_report.txt
+    - ./scripts/deploy.sh
+
+deploy_production:
+  stage: deploy
+  needs: ["deploy_staging"]
+  script:
+    - echo "=== DEPLOY PRODUCTION (needs deploy_staging) ==="
+    - ./scripts/deploy.sh

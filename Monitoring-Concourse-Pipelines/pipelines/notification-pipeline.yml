@@ -1,0 +1,68 @@
+jobs:
+- name: notify-on-success
+  public: true
+  plan:
+  - task: successful-task
+    config:
+      platform: linux
+      image_resource:
+        type: registry-image
+        source:
+          repository: busybox
+      run:
+        path: sh
+        args:
+        - -c
+        - |
+          echo "Task executing successfully..."
+          echo "Task completed."
+    on_success:
+      task: success-notification
+      config:
+        platform: linux
+        image_resource:
+          type: registry-image
+          source:
+            repository: curlimages/curl
+        run:
+          path: sh
+          args:
+          - -c
+          - |
+            curl -s -X POST http://host.docker.internal:3000 \
+              -H "Content-Type: application/json" \
+              -d '{"status":"SUCCESS","job":"notify-on-success","pipeline":"notification-demo"}'
+
+- name: notify-on-failure
+  public: true
+  plan:
+  - task: failing-task
+    config:
+      platform: linux
+      image_resource:
+        type: registry-image
+        source:
+          repository: busybox
+      run:
+        path: sh
+        args:
+        - -c
+        - |
+          echo "Task will fail..."
+          exit 1
+    on_failure:
+      task: failure-notification
+      config:
+        platform: linux
+        image_resource:
+          type: registry-image
+          source:
+            repository: curlimages/curl
+        run:
+          path: sh
+          args:
+          - -c
+          - |
+            curl -s -X POST http://host.docker.internal:3000 \
+              -H "Content-Type: application/json" \
+              -d '{"status":"FAILURE","job":"notify-on-failure","pipeline":"notification-demo"}'

@@ -1,0 +1,110 @@
+resources:
+- name: source-code
+  type: git
+  source:
+    uri: file:///home/ubuntu/docker-pipeline-lab.git
+    branch: main
+- name: docker-image
+  type: docker-image
+  source:
+    repository: my-app
+    tag: latest
+    insecure_registries:
+    - localhost:5000
+- name: base-image
+  type: docker-image
+  source:
+    repository: node
+    tag: 18-alpine
+
+jobs:
+- name: test-app
+  plan:
+  - get: source-code
+    trigger: true
+  - get: base-image
+  - task: run-tests
+    config:
+      platform: linux
+      image_resource:
+        type: docker-image
+        source:
+          repository: node
+          tag: 18-alpine
+      inputs:
+      - name: source-code
+      run:
+        path: sh
+        args:
+        - -c
+        - |
+          cd source-code
+          npm install
+          npm test
+          echo "Tests completed successfully!"
+
+- name: build-image
+  plan:
+  - get: source-code
+    trigger: true
+    passed:
+    - test-app
+  - task: build-docker-image
+    privileged: true
+    config:
+      platform: linux
+      image_resource:
+        type: docker-image
+        source:
+          repository: concourse/docker-image-resource
+          tag: latest
+      inputs:
+      - name: source-code
+      outputs:
+      - name: built-image
+      run:
+        path: sh
+        args:
+        - -c
+        - |
+          cd source-code
+          echo "Building Docker image..."
+          docker build -t my-app:latest .
+          docker save my-app:latest -o ../built-image/image.tar
+          echo "Docker image built and saved successfully!"
+  - put: docker-image
+    params:
+      build: source-code
+
+- name: deploy-local
+  plan:
+  - get: source-code
+    trigger: true
+    passed:
+    - build-image
+  - task: deploy-container
+    privileged: true
+    config:
+      platform: linux
+      image_resource:
+        type: docker-image
+        source:
+          repository: docker
+          tag: latest
+      inputs:
+      - name: source-code
+      run:
+        path: sh
+        args:
+        - -c
+        - |
+          cd source-code
+          echo "Deploying application..."
+          docker build -t my-app:latest .
+          docker stop my-app-container || true
+          docker rm my-app-container || true
+          docker run -d --name my-app-container -p 3001:3000 my-app:latest
+          echo "Application deployed successfully!"
+          echo "Testing deployment..."
+          sleep 5
+          curl -f http://localhost:3001/ || echo "Deployment test failed"

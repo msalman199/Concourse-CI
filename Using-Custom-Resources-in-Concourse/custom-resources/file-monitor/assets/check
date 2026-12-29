@@ -1,0 +1,29 @@
+#!/bin/bash
+set -e
+
+exec 3>&1
+exec 1>&2
+
+payload=$(cat)
+
+source_pattern=$(echo "$payload" | jq -r '.source.pattern // "*.txt"')
+current_version=$(echo "$payload" | jq -r '.version.timestamp // empty')
+
+echo "Checking for files matching pattern: $source_pattern"
+echo "Current version timestamp: $current_version"
+
+current_timestamp=$(date +%s)
+
+if [ -z "$current_version" ]; then
+  echo "No previous version found, returning current timestamp"
+  jq -n --arg timestamp "$current_timestamp" '[{timestamp: $timestamp}]' >&3
+else
+  time_diff=$((current_timestamp - current_version))
+  if [ "$time_diff" -gt 60 ]; then
+    echo "60s window elapsed, reporting a new version"
+    jq -n --arg timestamp "$current_timestamp" '[{timestamp: $timestamp}]' >&3
+  else
+    echo "No new version yet"
+    jq -n --arg timestamp "$current_version" '[{timestamp: $timestamp}]' >&3
+  fi
+fi

@@ -1,0 +1,190 @@
+---
+resources:
+- name: source-code
+  type: git
+  source:
+    uri: https://github.com/concourse/examples.git
+    branch: master
+
+jobs:
+# Sequential job that starts the pipeline
+- name: initialize-pipeline
+  plan:
+  - get: source-code
+    trigger: true
+  - task: setup-environment
+    config:
+      platform: linux
+      image_resource:
+        type: registry-image
+        source:
+          repository: ubuntu
+          tag: "20.04"
+      run:
+        path: bash
+        args:
+        - -c
+        - |
+          echo "=== Pipeline Initialization ==="
+          echo "Pipeline started at: $(date)"
+          echo "Setting up shared resources..."
+          sleep 3
+          echo "Environment initialized successfully"
+
+# Parallel Build Jobs (fan-out from initialize-pipeline)
+- name: build-application
+  plan:
+  - get: source-code
+    passed: [initialize-pipeline]
+    trigger: true
+  - task: build-app
+    config:
+      platform: linux
+      image_resource:
+        type: registry-image
+        source:
+          repository: ubuntu
+          tag: "20.04"
+      run:
+        path: bash
+        args:
+        - -c
+        - |
+          echo "=== Application Build Job ==="
+          echo "Build started at: $(date)"
+          echo "Installing build dependencies..."
+          sleep 5
+          echo "Compiling application code..."
+          sleep 8
+          echo "Build completed successfully at: $(date)"
+
+- name: build-documentation
+  plan:
+  - get: source-code
+    passed: [initialize-pipeline]
+    trigger: true
+  - task: build-docs
+    config:
+      platform: linux
+      image_resource:
+        type: registry-image
+        source:
+          repository: ubuntu
+          tag: "20.04"
+      run:
+        path: bash
+        args:
+        - -c
+        - |
+          echo "=== Documentation Build Job ==="
+          echo "Documentation build started at: $(date)"
+          echo "Generating API documentation..."
+          sleep 6
+          echo "Building user guides..."
+          sleep 5
+          echo "Documentation build completed at: $(date)"
+
+# Parallel Testing Jobs (fan-out from build-application)
+- name: unit-tests
+  plan:
+  - get: source-code
+    passed: [build-application]
+    trigger: true
+  - task: run-unit-tests
+    config:
+      platform: linux
+      image_resource:
+        type: registry-image
+        source:
+          repository: ubuntu
+          tag: "20.04"
+      run:
+        path: bash
+        args:
+        - -c
+        - |
+          echo "=== Unit Testing Job ==="
+          echo "Unit tests started at: $(date)"
+          echo "Running unit test suite..."
+          sleep 10
+          echo "Unit tests completed successfully at: $(date)"
+          echo "All unit tests passed: 15/15"
+
+- name: integration-tests
+  plan:
+  - get: source-code
+    passed: [build-application]
+    trigger: true
+  - task: run-integration-tests
+    config:
+      platform: linux
+      image_resource:
+        type: registry-image
+        source:
+          repository: ubuntu
+          tag: "20.04"
+      run:
+        path: bash
+        args:
+        - -c
+        - |
+          echo "=== Integration Testing Job ==="
+          echo "Integration tests started at: $(date)"
+          echo "Running integration test suite..."
+          sleep 12
+          echo "Integration tests completed successfully at: $(date)"
+          echo "All integration tests passed: 8/8"
+
+- name: security-scan
+  plan:
+  - get: source-code
+    passed: [build-application]
+    trigger: true
+  - task: run-security-scan
+    config:
+      platform: linux
+      image_resource:
+        type: registry-image
+        source:
+          repository: ubuntu
+          tag: "20.04"
+      run:
+        path: bash
+        args:
+        - -c
+        - |
+          echo "=== Security Scanning Job ==="
+          echo "Security scan started at: $(date)"
+          echo "Running vulnerability scans..."
+          sleep 15
+          echo "Security scan completed successfully at: $(date)"
+          echo "No vulnerabilities found"
+
+# Fan-in job: waits for build-documentation and all three test jobs
+- name: prepare-deployment
+  plan:
+  - get: source-code
+    passed: [unit-tests, integration-tests, security-scan]
+    trigger: true
+  - task: deployment-preparation
+    config:
+      platform: linux
+      image_resource:
+        type: registry-image
+        source:
+          repository: ubuntu
+          tag: "20.04"
+      run:
+        path: bash
+        args:
+        - -c
+        - |
+          echo "=== Deployment Preparation Job ==="
+          echo "Deployment preparation started at: $(date)"
+          echo "All parallel jobs completed successfully!"
+          echo "Validating deployment readiness..."
+          sleep 4
+          echo "Build artifacts available"
+          echo "All tests passed"
+          echo "Security scan clean"
+          echo "Deployment preparation completed at: $(date)"

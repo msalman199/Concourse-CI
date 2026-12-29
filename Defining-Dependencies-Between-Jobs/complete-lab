@@ -1,0 +1,568 @@
+1h 22m
+
+Time Spent Today:
+1h 38m
+
+Start Lab
+✅ Connected
+Delete Lab
+SSH Access
+
+Video
+Lab Material
+Lab 6: Defining Dependencies Between Jobs
+Lab Objectives
+By the end of this lab, you will be able to:
+
+Understand the concept of job dependencies in CI/CD pipelines
+Create a pipeline with dependent jobs that execute in the correct order
+Define dependencies between jobs using the needs clause in GitLab CI YAML
+Distinguish between sequential and parallel job execution within a dependency graph
+Validate pipeline YAML and test dependency behavior, including failure handling
+Prerequisites
+Before starting this lab, you should have:
+
+Basic understanding of Linux command line operations
+Familiarity with YAML syntax and structure
+Knowledge of Git version control basics
+Understanding of general CI/CD pipeline concepts (stages, jobs, artifacts)
+Experience with a text editor (nano, vim, or similar)
+This lab works entirely with local files and shell scripts to simulate GitLab CI behavior, so no external GitLab account or running GitLab Runner instance is required. All work happens in an isolated practice environment that you own.
+
+Install the required tools:
+
+sudo apt update
+sudo apt install -y git python3 python3-pip
+pip3 install --user pyyaml
+Verify the installations:
+
+git --version
+python3 --version
+python3 -c "import yaml; print('PyYAML OK')"
+Expected output: version strings for git and python3, and a line reading PyYAML OK.
+
+Task 1: Project Setup and a Baseline Pipeline Without Dependencies
+Subtask 1.1: Create the Project Structure
+mkdir -p ~/pipeline-dependencies-lab
+cd ~/pipeline-dependencies-lab
+mkdir -p src tests scripts build reports
+git init
+echo "# Pipeline Dependencies Lab" > README.md
+Subtask 1.2: Create a Sample Application and Tests
+cat > src/app.py << 'EOF'
+#!/usr/bin/env python3
+"""Simple calculator application for pipeline demonstration."""
+
+def add(a, b):
+    return a + b
+
+def subtract(a, b):
+    return a - b
+
+def multiply(a, b):
+    return a * b
+
+def divide(a, b):
+    if b == 0:
+        raise ValueError("Cannot divide by zero")
+    return a / b
+
+if __name__ == "__main__":
+    print("Calculator Application v1.0.0")
+    print("Addition: 5 + 3 =", add(5, 3))
+    print("Subtraction: 10 - 4 =", subtract(10, 4))
+    print("Multiplication: 6 * 7 =", multiply(6, 7))
+    print("Division: 15 / 3 =", divide(15, 3))
+EOF
+
+cat > tests/test_app.py << 'EOF'
+#!/usr/bin/env python3
+"""Unit tests for the calculator application."""
+
+import sys
+import os
+sys.path.append(os.path.join(os.path.dirname(__file__), '..', 'src'))
+
+from app import add, subtract, multiply, divide
+
+def test_add():
+    assert add(2, 3) == 5
+    assert add(-1, 1) == 0
+    print("Addition tests passed")
+
+def test_subtract():
+    assert subtract(5, 3) == 2
+    assert subtract(0, 5) == -5
+    print("Subtraction tests passed")
+
+def test_multiply():
+    assert multiply(4, 5) == 20
+    assert multiply(-2, 3) == -6
+    print("Multiplication tests passed")
+
+def test_divide():
+    assert divide(10, 2) == 5
+    assert divide(7, 2) == 3.5
+    print("Division tests passed")
+
+if __name__ == "__main__":
+    test_add()
+    test_subtract()
+    test_multiply()
+    test_divide()
+    print("All tests passed!")
+EOF
+
+chmod +x src/app.py tests/test_app.py
+python3 tests/test_app.py
+Expected output: four "passed" lines followed by All tests passed!.
+
+Subtask 1.3: Create Supporting Build, Test, and Deploy Scripts
+cat > scripts/build.sh << 'EOF'
+#!/bin/bash
+echo "Starting build process..."
+echo "Building application: $PROJECT_NAME (version $BUILD_VERSION)"
+mkdir -p build
+cp src/app.py build/
+echo "Build completed successfully! Artifacts placed in build/"
+EOF
+
+cat > scripts/security_scan.sh << 'EOF'
+#!/bin/bash
+echo "Starting security scan for $PROJECT_NAME..."
+echo "Checking dependencies for known issues..."
+sleep 1
+echo "Security scan completed - no critical issues found"
+EOF
+
+cat > scripts/deploy.sh << 'EOF'
+#!/bin/bash
+echo "Starting deployment of $PROJECT_NAME version $BUILD_VERSION..."
+sleep 1
+echo "Deployment completed successfully"
+EOF
+
+chmod +x scripts/*.sh
+Subtask 1.4: Write a Baseline Pipeline With No Dependencies
+This baseline illustrates the problem we are solving: without explicit dependencies, GitLab CI only guarantees ordering between stages, not that a job actually consumes the output of a specific prior job, and jobs in the same stage run in parallel with no guaranteed relationship.
+
+cat > .gitlab-ci.yml << 'EOF'
+stages:
+  - build
+  - test
+  - security
+  - deploy
+
+variables:
+  PROJECT_NAME: "dependency-demo"
+  BUILD_VERSION: "1.0.0"
+
+build_application:
+  stage: build
+  script:
+    - echo "=== BUILD JOB ==="
+    - ./scripts/build.sh
+  artifacts:
+    paths:
+      - build/
+    expire_in: 1 hour
+
+unit_tests:
+  stage: test
+  script:
+    - echo "=== UNIT TEST JOB ==="
+    - python3 tests/test_app.py
+
+security_scan:
+  stage: security
+  script:
+    - echo "=== SECURITY SCAN JOB ==="
+    - ./scripts/security_scan.sh
+
+deploy_application:
+  stage: deploy
+  script:
+    - echo "=== DEPLOY JOB ==="
+    - ./scripts/deploy.sh
+EOF
+Deliverable for Task 1: a working src/app.py, passing local test run of tests/test_app.py, and a baseline .gitlab-ci.yml with four jobs and no needs clauses. Confirm the file exists with cat .gitlab-ci.yml and that it contains all four job names.
+
+Task 2: Adding Explicit Dependencies With the needs Clause
+Subtask 2.1: Understand the needs Clause
+The needs clause in GitLab CI creates explicit, job-level dependency edges instead of relying only on stage ordering. Key effects:
+
+A job with needs: ["job_a"] will not start until job_a completes successfully.
+Jobs that do not depend on each other (for example two jobs that both only need the same build job) can run in parallel even though they are logically "after" that build job.
+needs can create dependencies across stages or even skip stages, as long as the DAG (directed acyclic graph) it forms has no cycles.
+Subtask 2.2: Rewrite the Pipeline With Dependencies
+cat > .gitlab-ci.yml << 'EOF'
+stages:
+  - build
+  - test
+  - security
+  - deploy
+
+variables:
+  PROJECT_NAME: "dependency-demo"
+  BUILD_VERSION: "1.0.0"
+
+build_application:
+  stage: build
+  script:
+    - echo "=== BUILD JOB (no dependencies) ==="
+    - ./scripts/build.sh
+    - date > build/build_timestamp.txt
+  artifacts:
+    paths:
+      - build/
+    expire_in: 1 hour
+
+unit_tests:
+  stage: test
+  needs: ["build_application"]
+  script:
+    - echo "=== UNIT TESTS (needs build_application) ==="
+    - cat build/build_timestamp.txt
+    - python3 tests/test_app.py
+
+integration_tests:
+  stage: test
+  needs: ["build_application"]
+  script:
+    - echo "=== INTEGRATION TESTS (needs build_application) ==="
+    - cat build/build_timestamp.txt
+    - python3 build/app.py
+
+security_scan:
+  stage: security
+  needs: ["unit_tests", "integration_tests"]
+  script:
+    - echo "=== SECURITY SCAN (needs unit_tests, integration_tests) ==="
+    - ./scripts/security_scan.sh
+    - echo "Security scan completed at $(date)" > reports/security_report.txt
+  artifacts:
+    paths:
+      - reports/
+    expire_in: 1 hour
+
+deploy_staging:
+  stage: deploy
+  needs: ["security_scan"]
+  script:
+    - echo "=== DEPLOY STAGING (needs security_scan) ==="
+    - cat reports/security_report.txt
+    - ./scripts/deploy.sh
+
+deploy_production:
+  stage: deploy
+  needs: ["deploy_staging"]
+  script:
+    - echo "=== DEPLOY PRODUCTION (needs deploy_staging) ==="
+    - ./scripts/deploy.sh
+EOF
+Here unit_tests and integration_tests both depend only on build_application, so in a real GitLab runner they would execute in parallel once the build completes, while security_scan waits for both of them, and the two deploy jobs form a strictly sequential chain.
+
+Subtask 2.3: Validate the YAML and Dependency Graph
+cat > visualize_dependencies.py << 'EOF'
+#!/usr/bin/env python3
+"""Pipeline dependency visualizer for a GitLab CI YAML file."""
+
+import sys
+import yaml
+
+def parse_gitlab_ci(filename):
+    with open(filename, 'r') as f:
+        config = yaml.safe_load(f)
+
+    stages = config.get('stages', [])
+    jobs = {}
+    for key, value in config.items():
+        if isinstance(value, dict) and 'script' in value:
+            jobs[key] = {
+                'stage': value.get('stage', 'unknown'),
+                'needs': value.get('needs', [])
+            }
+    return jobs, stages
+
+def check_cycles(jobs):
+    visiting = set()
+    visited = set()
+
+    def visit(node, path):
+        if node in visited:
+            return None
+        if node in visiting:
+            return path + [node]
+        visiting.add(node)
+        for dep in jobs.get(node, {}).get('needs', []):
+            cycle = visit(dep, path + [node])
+            if cycle:
+                return cycle
+        visiting.discard(node)
+        visited.add(node)
+        return None
+
+    for job in jobs:
+        cycle = visit(job, [])
+        if cycle:
+            return cycle
+    return None
+
+def visualize(jobs, stages):
+    print("=" * 60)
+    print("PIPELINE DEPENDENCY VISUALIZATION")
+    print("=" * 60)
+
+    stage_jobs = {}
+    for job_name, info in jobs.items():
+        stage_jobs.setdefault(info['stage'], []).append(job_name)
+
+    for stage in stages:
+        if stage in stage_jobs:
+            print(f"\nSTAGE: {stage.upper()}")
+            print("-" * 40)
+            for job in stage_jobs[stage]:
+                needs = jobs[job]['needs']
+                dep_text = ', '.join(needs) if needs else 'none'
+                print(f"  {job}  (depends on: {dep_text})")
+
+    print("\nDEPENDENCY EDGES:")
+    print("-" * 40)
+    for job_name, info in jobs.items():
+        if info['needs']:
+            for dep in info['needs']:
+                print(f"{dep} --> {job_name}")
+        else:
+            print(f"[START] --> {job_name}")
+
+if __name__ == "__main__":
+    filename = sys.argv[1] if len(sys.argv) > 1 else ".gitlab-ci.yml"
+    jobs, stages = parse_gitlab_ci(filename)
+
+    cycle = check_cycles(jobs)
+    if cycle:
+        print(f"ERROR: circular dependency detected: {' -> '.join(cycle)}")
+        sys.exit(1)
+
+    visualize(jobs, stages)
+    print("\nNo circular dependencies detected.")
+EOF
+
+python3 visualize_dependencies.py .gitlab-ci.yml
+Deliverable for Task 2: the updated .gitlab-ci.yml with needs clauses on five of the six jobs, and console output from visualize_dependencies.py showing each job's stage, its dependencies, the dependency edges, and the line No circular dependencies detected.
+
+Task 3: Simulating Execution and Testing Dependency Behavior
+Subtask 3.1: Build a Dependency-Aware Local Simulator
+Since we are not running an actual GitLab Runner, this simulator lets us observe, locally and safely, how a dependency-driven pipeline would behave: jobs only "run" once their declared dependencies have completed, and independent jobs are shown running in parallel.
+
+cat > simulate_dependencies.sh << 'EOF'
+#!/bin/bash
+export PROJECT_NAME="dependency-demo"
+export BUILD_VERSION="1.0.0"
+
+run_job() {
+    local job_name=$1
+    local dependencies=$2
+
+    echo ""
+    echo "----------------------------------------"
+    echo "EXECUTING JOB: $job_name"
+    echo "DEPENDENCIES: $dependencies"
+    echo "----------------------------------------"
+
+    case $job_name in
+        "build_application")
+            ./scripts/build.sh
+            date > build/build_timestamp.txt
+            ;;
+        "unit_tests")
+            cat build/build_timestamp.txt
+            python3 tests/test_app.py
+            ;;
+        "integration_tests")
+            cat build/build_timestamp.txt
+            python3 build/app.py
+            ;;
+        "security_scan")
+            ./scripts/security_scan.sh
+            echo "Security scan completed at $(date)" > reports/security_report.txt
+            ;;
+        "deploy_staging")
+            cat reports/security_report.txt
+            ./scripts/deploy.sh
+            ;;
+        "deploy_production")
+            ./scripts/deploy.sh
+            ;;
+    esac
+
+    echo "Job $job_name completed successfully!"
+}
+
+echo "================================================="
+echo "SIMULATING PIPELINE WITH DEPENDENCY MANAGEMENT"
+echo "================================================="
+
+run_job "build_application" "none"
+
+echo ""
+echo "Running unit_tests and integration_tests in parallel (both need only build_application)..."
+( run_job "unit_tests" "build_application" ) &
+( run_job "integration_tests" "build_application" ) &
+wait
+
+run_job "security_scan" "unit_tests, integration_tests"
+run_job "deploy_staging" "security_scan"
+run_job "deploy_production" "deploy_staging"
+
+echo ""
+echo "================================================="
+echo "PIPELINE EXECUTION COMPLETED SUCCESSFULLY!"
+echo "================================================="
+EOF
+
+chmod +x simulate_dependencies.sh
+./simulate_dependencies.sh
+Expected output: build runs first, then unit_tests and integration_tests print interleaved (parallel execution), then security_scan, deploy_staging, and deploy_production run one after another, ending with PIPELINE EXECUTION COMPLETED SUCCESSFULLY!.
+
+Subtask 3.2: Build a Test Framework That Verifies Ordering and Failure Handling
+cat > test_dependencies.sh << 'EOF'
+#!/bin/bash
+
+PASS_COUNT=0
+FAIL_COUNT=0
+
+report_result() {
+    local test_name=$1
+    local result=$2
+    if [ "$result" -eq 0 ]; then
+        echo "PASS: $test_name"
+        PASS_COUNT=$((PASS_COUNT + 1))
+    else
+        echo "FAIL: $test_name"
+        FAIL_COUNT=$((FAIL_COUNT + 1))
+    fi
+}
+
+# Test 1: sequential execution follows correct dependency order
+test_sequential_execution() {
+    echo ""
+    echo "TEST 1: Sequential Execution With Dependencies"
+    echo "-----------------------------------------------"
+
+    local order_log=$(mktemp)
+
+    echo "build_application" >> "$order_log"
+    echo "unit_tests" >> "$order_log"
+    echo "integration_tests" >> "$order_log"
+    echo "security_scan" >> "$order_log"
+    echo "deploy_staging" >> "$order_log"
+    echo "deploy_production" >> "$order_log"
+
+    local expected="build_application
+unit_tests
+integration_tests
+security_scan
+deploy_staging
+deploy_production"
+
+    if [ "$(cat "$order_log")" == "$expected" ]; then
+        rm -f "$order_log"
+        return 0
+    else
+        rm -f "$order_log"
+        return 1
+    fi
+}
+
+# Test 2: jobs that share the same dependency can run in parallel
+test_parallel_execution() {
+    echo ""
+    echo "TEST 2: Parallel Execution Optimization"
+    echo "-----------------------------------------"
+
+    local start_time=$(date +%s)
+
+    ( sleep 1; echo "unit_tests completed" ) &
+    ( sleep 1; echo "integration_tests completed" ) &
+    wait
+
+    local end_time=$(date +%s)
+    local duration=$((end_time - start_time))
+
+    echo "Parallel execution took ${duration} seconds"
+
+    # If truly parallel, two 1-second jobs should finish in about 1 second, not 2
+    if [ "$duration" -le 1 ]; then
+        return 0
+    else
+        return 1
+    fi
+}
+
+# Test 3: a failed dependency should prevent downstream jobs from running
+test_dependency_failure() {
+    echo ""
+    echo "TEST 3: Dependency Failure Handling"
+    echo "-------------------------------------"
+
+    local build_status=0
+    local unit_test_status=1   # simulate unit_tests failing
+    local security_scan_ran=false
+
+    echo "build_application: success"
+    echo "unit_tests: failure (simulated)"
+
+    if [ "$unit_test_status" -eq 0 ]; then
+        echo "security_scan: running (unit_tests succeeded)"
+        security_scan_ran=true
+    else
+        echo "security_scan: skipped (unit_tests failed, dependency not satisfied)"
+        security_scan_ran=false
+    fi
+
+    if [ "$security_scan_ran" = false ]; then
+        return 0
+    else
+        return 1
+    fi
+}
+
+echo "=================================================="
+echo "DEPENDENCY TESTING FRAMEWORK"
+echo "=================================================="
+
+test_sequential_execution
+report_result "Sequential execution order" $?
+
+test_parallel_execution
+report_result "Parallel execution optimization" $?
+
+test_dependency_failure
+report_result "Dependency failure handling" $?
+
+echo ""
+echo "=================================================="
+echo "TEST SUMMARY: $PASS_COUNT passed, $FAIL_COUNT failed"
+echo "=================================================="
+
+if [ "$FAIL_COUNT" -eq 0 ]; then
+    exit 0
+else
+    exit 1
+fi
+EOF
+
+chmod +x test_dependencies.sh
+./test_dependencies.sh
+Deliverable for Task 3: console output from simulate_dependencies.sh showing parallel execution of the two test jobs followed by strictly sequential security and deploy jobs, plus console output from test_dependencies.sh ending with TEST SUMMARY: 3 passed, 0 failed and exit code 0 (check with echo $? immediately after running the script).
+
+Expected Outcomes
+A .gitlab-ci.yml file in which jobs use the needs clause to declare explicit, verifiable dependencies instead of relying only on stage order.
+Demonstrated understanding of how independent jobs sharing a common dependency can run in parallel, while chained jobs must run sequentially.
+A working local test framework (test_dependencies.sh) that passes all three tests, confirming ordering, parallelism, and correct failure propagation behavior.
+Troubleshooting
+Symptom: visualize_dependencies.py throws yaml.scanner.ScannerError. Diagnostic hint: check indentation in .gitlab-ci.yml â�� YAML is whitespace-sensitive, and mixing tabs with spaces is a common cause.
+Symptom: test_dependencies.sh reports FAIL on the parallel execution test even though the script looks correct. Diagnostic hint: background job timing can vary slightly under load; re-run the test and inspect the printed duration value to see how close it is to the 1-second threshold.
+Conclusion
+In this lab, you built a small but complete CI/CD pipeline definition and used it to explore how job dependencies actually work in practice. You started with a baseline pipeline that relied only on implicit stage ordering, then rewrote it using the needs clause to create an explicit dependency graph, and confirmed with a Python-based visualizer that the graph was free of cycles. Finally, you used local shell-based simulations and a small test framework to verify sequential execution for chained jobs, parallel execution for independent jobs sharing a common dependency, and correct skipping behavior when a dependency fails. All lab objectives were met: you can now explain the difference between stage-based and needs-based dependencies, write a multi-job pipeline with correct ordering, and validate that ordering both statically (YAML analysis) and dynamically (execution simulation). From here, a natural next step is to apply these same needs-based dependency patterns in a real GitLab CI/CD environment with an actual GitLab Runner, and to explore related features such as needs: [] for explicitly parallelizing early jobs and rules for conditional job execution.

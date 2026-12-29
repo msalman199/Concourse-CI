@@ -1,0 +1,105 @@
+resources:
+  - name: source-code
+    type: git
+    source:
+      uri: file:///home/$(whoami)/git-server/sample-project.git
+      branch: master
+
+jobs:
+  - name: unit-tests
+    plan:
+      - get: source-code
+        trigger: true
+      - task: run-unit-tests
+        config:
+          platform: linux
+          image_resource:
+            type: docker-image
+            source:
+              repository: python
+              tag: "3.9"
+          inputs:
+            - name: source-code
+          run:
+            path: /bin/bash
+            args:
+              - -c
+              - |
+                cd source-code
+                echo "=== Running Unit Tests ==="
+                python3 test_app.py -v
+                echo "Unit tests passed!"
+
+  - name: code-quality
+    plan:
+      - get: source-code
+        trigger: true
+      - task: check-code-quality
+        config:
+          platform: linux
+          image_resource:
+            type: docker-image
+            source:
+              repository: python
+              tag: "3.9"
+          inputs:
+            - name: source-code
+          run:
+            path: /bin/bash
+            args:
+              - -c
+              - |
+                cd source-code
+                echo "=== Checking Code Quality ==="
+                python3 -m py_compile *.py
+                echo "Code quality check passed!"
+
+  - name: integration-tests
+    plan:
+      - get: source-code
+        trigger: true
+        passed: [unit-tests, code-quality]
+      - task: run-integration-tests
+        config:
+          platform: linux
+          image_resource:
+            type: docker-image
+            source:
+              repository: python
+              tag: "3.9"
+          inputs:
+            - name: source-code
+          run:
+            path: /bin/bash
+            args:
+              - -c
+              - |
+                cd source-code
+                echo "=== Running Integration Tests ==="
+                python3 app.py
+                echo "Integration tests passed!"
+
+  - name: deploy
+    plan:
+      - get: source-code
+        trigger: true
+        passed: [integration-tests]
+      - task: deploy-application
+        config:
+          platform: linux
+          image_resource:
+            type: docker-image
+            source:
+              repository: python
+              tag: "3.9"
+          inputs:
+            - name: source-code
+          run:
+            path: /bin/bash
+            args:
+              - -c
+              - |
+                cd source-code
+                echo "=== Deploying Application ==="
+                echo "Application deployed successfully!"
+                echo "Deployment timestamp: $(date)"
