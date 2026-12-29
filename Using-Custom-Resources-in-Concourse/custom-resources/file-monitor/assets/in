@@ -1,0 +1,34 @@
+#!/bin/bash
+set -e
+
+exec 3>&1
+exec 1>&2
+
+destination=$1
+payload=$(cat)
+
+source_pattern=$(echo "$payload" | jq -r '.source.pattern // "*.txt"')
+version_timestamp=$(echo "$payload" | jq -r '.version.timestamp')
+
+echo "Fetching version: $version_timestamp into $destination"
+
+mkdir -p "$destination"
+fetched_at=$(date -Iseconds)
+
+{
+  echo "File content for version $version_timestamp"
+  echo "Pattern: $source_pattern"
+  echo "Fetched at: $fetched_at"
+} > "$destination/monitored_file.txt"
+
+jq -n \
+  --arg timestamp "$version_timestamp" \
+  --arg pattern "$source_pattern" \
+  --arg fetched_at "$fetched_at" \
+  '{
+    version: {timestamp: $timestamp},
+    metadata: [
+      {name: "pattern", value: $pattern},
+      {name: "fetched_at", value: $fetched_at}
+    ]
+  }' >&3

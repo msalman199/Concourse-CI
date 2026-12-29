@@ -1,0 +1,45 @@
+resource_types:
+- name: file-monitor
+  type: registry-image
+  source:
+    repository: localhost:5000/file-monitor-resource
+    tag: latest
+
+resources:
+- name: monitored-files
+  type: file-monitor
+  source:
+    pattern: "*.txt"
+  check_every: 1m
+
+jobs:
+- name: process-files
+  plan:
+  - get: monitored-files
+    trigger: true
+  - task: process-file-content
+    config:
+      platform: linux
+      image_resource:
+        type: registry-image
+        source:
+          repository: alpine
+          tag: "3.19"
+      inputs:
+      - name: monitored-files
+      outputs:
+      - name: processed-files
+      run:
+        path: sh
+        args:
+        - -c
+        - |
+          echo "Processing monitored files..."
+          ls -la monitored-files/
+          cat monitored-files/monitored_file.txt
+          {
+            echo "=== PROCESSED ==="
+            cat monitored-files/monitored_file.txt
+            echo "Processed at: $(date)"
+          } > processed-files/processed_output.txt
+          echo "Processing completed successfully"
