@@ -1,0 +1,79 @@
+pipeline {
+    agent any
+    
+    stages {
+        stage('Preparation') {
+            steps {
+                script {
+                    echo "Starting containerized pipeline execution"
+                    echo "Available Docker images:"
+                    sh 'docker images'
+                }
+            }
+        }
+        
+        stage('Basic Job in Container') {
+            steps {
+                script {
+                    echo "Running basic job in container"
+                    sh '''
+                        docker run --rm \
+                        -v $(pwd):/workspace \
+                        basic-job-runner:latest
+                    '''
+                }
+            }
+        }
+        
+        stage('Test Execution in Container') {
+            steps {
+                script {
+                    echo "Running tests in isolated container"
+                    sh '''
+                        docker run --rm \
+                        -v $(pwd):/tests \
+                        test-runner:latest
+                    '''
+                }
+            }
+        }
+        
+        stage('Build in Container') {
+            steps {
+                script {
+                    echo "Running build process in container"
+                    sh '''
+                        docker run --rm \
+                        -v $(pwd):/build \
+                        build-runner:latest
+                    '''
+                }
+            }
+        }
+        
+        stage('Container Cleanup') {
+            steps {
+                script {
+                    echo "Cleaning up unused containers and images"
+                    sh '''
+                        docker container prune -f
+                        echo "Container cleanup completed"
+                    '''
+                }
+            }
+        }
+    }
+    
+    post {
+        always {
+            echo "Pipeline execution completed"
+            sh 'docker ps -a'
+        }
+        success {
+            echo "All containerized jobs executed successfully!"
+        }
+        failure {
+            echo "Pipeline failed - check container logs"
+        }
+    }
+}
